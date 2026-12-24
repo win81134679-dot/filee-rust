@@ -57,6 +57,7 @@ pub struct Args {
     pub background: bool,
     pub settings: bool,
     pub quit: bool,
+    pub check_update: bool,
     pub selftest: bool,
     pub convert: Vec<PathBuf>,
 }
@@ -78,6 +79,7 @@ pub fn parse_args(args: &[String]) -> Args {
             "--background" => out.background = true,
             "--settings" => out.settings = true,
             "--quit" => out.quit = true,
+            "--check-update" => out.check_update = true,
             "--selftest" => out.selftest = true,
             "--convert" => collecting = true,
             "--convert-list" => expect_list = true,
@@ -101,6 +103,8 @@ fn main() {
     if !instance.is_first {
         let forwarded = if args.quit {
             single::forward(&["--quit".to_string()])
+        } else if args.check_update {
+            single::forward(&["--check-update".to_string()])
         } else if !args.convert.is_empty() {
             let mut a = vec!["--convert".to_string()];
             a.extend(args.convert.iter().map(|p| p.to_string_lossy().into_owned()));
@@ -233,6 +237,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let parsed = parse_args(&args);
                 if parsed.quit {
                     events::post(AppEvent::Quit);
+                } else if parsed.check_update {
+                    core::self_update::check_now();
                 } else if !parsed.convert.is_empty() {
                     events::post(AppEvent::Convert(parsed.convert));
                 } else if parsed.settings {
@@ -270,6 +276,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             if core::store::reload_if_changed() {
                 handle_event(AppEvent::DataChanged);
             }
+            core::self_update::install_when_free(core::jobs::is_busy() || core::hosted::is_running());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -381,6 +388,8 @@ mod tests {
         ]);
         assert!(args.background);
         assert_eq!(args.convert, vec![exe]);
+        assert!(!args.check_update);
+        assert!(parse_args(&["--check-update".into()]).check_update);
     }
 
     #[test]

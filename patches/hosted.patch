@@ -105,31 +105,33 @@ index e67edbf..750e1e3 100644
          {
              // Explorer may start one process per selected file: the first one brings the selection, or (when it can't
 diff --git a/src/Filee.App/Assets/i18n/en.json b/src/Filee.App/Assets/i18n/en.json
-index 518a557..2744ade 100644
+index 518a557..2ad2897 100644
 --- a/src/Filee.App/Assets/i18n/en.json
 +++ b/src/Filee.App/Assets/i18n/en.json
-@@ -434,6 +434,7 @@
+@@ -434,6 +434,8 @@
    "engine.libreoffice.description": "Reads older and less common formats: DOC, PPT, Pages, Keynote, Numbers, WordPerfect, ClarisWorks, Publisher, Visio…\nAlso saves as DOC, XLS, PPT, ODT, ODP, OpenDocument templates and EMF.",
    "engine.translator.description": "Translates documents and e-books locally using offline Ollama models.\nAlso translates SRT and WebVTT subtitles: only the cue text is sent to the model, cue numbers and timestamps are kept.",
    "engine.exiftool.description": "Reads every metadata field of pictures, PDFs, video and sound, and edits them in most kinds of file without touching the file's content.\nUsed by the Metadata tool; without it the fields are shown read-only.\nWith Keep metadata (EXIF) on, also copies a camera RAW photo's EXIF into the JPG, PNG, WebP, AVIF, JPEG XL and HEIC pictures converted from it.",
 +  "engine.msoffice.description": "Converts Word, Excel and PowerPoint files (DOCX, DOC, RTF, ODT, XLSX, XLS, CSV, PPTX, PPT, ODP) to PDF and between their formats with the Microsoft Office installed on this PC. Used first when it converted a test file here; anything it cannot convert goes to LibreOffice.",
++  "update.rust_failed": "Filee Rust could not be checked or updated. Check the internet connection, or use \"Check for updates\" in the tray menu.",
  
    "profile.images": "Images",
    "profile.pdf": "PDF",
 diff --git a/src/Filee.App/Assets/i18n/zh-TW.json b/src/Filee.App/Assets/i18n/zh-TW.json
-index c6b251a..861be2e 100644
+index c6b251a..e0ea3de 100644
 --- a/src/Filee.App/Assets/i18n/zh-TW.json
 +++ b/src/Filee.App/Assets/i18n/zh-TW.json
-@@ -434,6 +434,7 @@
+@@ -434,6 +434,8 @@
    "engine.libreoffice.description": "讀取較舊或少見的格式，如 DOC、PPT、Pages、Keynote、Numbers、WordPerfect、ClarisWorks、Publisher、Visio。\n也能儲存為 DOC、XLS、PPT、ODT、ODP、OpenDocument 範本或 EMF。",
    "engine.translator.description": "使用離線 Ollama 模型在本地翻譯文件與電子書。\n也能翻譯 SRT 和 WebVTT 字幕：只將字幕文字傳送給模型，字幕序號和時間軸保持不變。",
    "engine.exiftool.description": "讀取圖片、PDF、影片和音訊的所有中繼資料欄位，並在大多數類型的檔案中編輯它們，不更動檔案內容。\n供「中繼資料」工具使用；沒有它時，欄位只能檢視。\n開啟「保留中繼資料 (EXIF)」時，也會把相機 RAW 照片的 EXIF 複製到由它轉換出的 JPG、PNG、WebP、AVIF、JPEG XL 和 HEIC 圖片中。",
 +  "engine.msoffice.description": "用這台電腦裝的 Microsoft Office 把 Word、Excel、PowerPoint 檔（DOCX、DOC、RTF、ODT、XLSX、XLS、CSV、PPTX、PPT、ODP）轉成 PDF 或彼此互轉。在這台實際試轉成功才會優先使用；它轉不了的檔改由 LibreOffice 轉。",
++  "update.rust_failed": "Filee Rust 檢查或更新沒有成功，請確認網路，或用系統匣選單的「檢查更新」再試一次。",
  
    "profile.images": "圖片",
    "profile.pdf": "PDF",
 diff --git a/src/Filee.App/Program.cs b/src/Filee.App/Program.cs
-index b42e926..85dd1e4 100644
+index b42e926..9df3445 100644
 --- a/src/Filee.App/Program.cs
 +++ b/src/Filee.App/Program.cs
 @@ -12,6 +12,7 @@
@@ -159,7 +161,7 @@ index b42e926..85dd1e4 100644
          Elevation = Filee.Platform.Windows.Elevation.Probe();
          var startup = StartupDiagnostics.Describe(UpdateService.CurrentVersion, Environment.ProcessPath,
              StartupDiagnostics.InstallKind(UpdateService.IsInstalled, UpdateService.IsReleaseBuild), Elevation,
-@@ -339,3 +352,436 @@ public static AppBuilder BuildAvaloniaApp()
+@@ -339,3 +352,485 @@ public static AppBuilder BuildAvaloniaApp()
      internal static bool LinuxDrawsInSoftware => OperatingSystem.IsLinux()
          && WindowsRendering.Normalize(Environment.GetEnvironmentVariable(WindowsRendering.Variable)) == "software";
  }
@@ -294,21 +296,61 @@ index b42e926..85dd1e4 100644
 +    private static string Need(string name) =>
 +        Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : throw new InvalidOperationException(name + " is not set");
 +
-+    private static async Task<int> RunAsync(ILogger log)
++    /// <summary>Filee Rust's own version ("1.11") in a Filee it started, for the About page; null otherwise.</summary>
++    public static string? OwnVersion =>
++        Program.Options.Hosted && Environment.GetEnvironmentVariable("FILEE_RUST_CURRENT")?.Trim() is { Length: > 0 } v ? v : null;
++
++    /// <summary>
++    /// "Check now" in the settings window: the newest signed release of Filee Rust for this machine that is newer than
++    /// the running one, or null. Same inputs as <see cref="Run"/> (filee-rust.exe gives them to every Filee it starts).
++    /// </summary>
++    public static async Task<string?> FindNewerAsync(ILogger log)
++    {
++        using var http = NewClient();
++        return (await FindAsync(http, log))?.Text;
++    }
++
++    /// <summary>
++    /// "Update" in the settings window: the running filee-rust.exe downloads, verifies and installs it (its tray says
++    /// how far it is). The window closes, because nothing is installed while a hosted Filee runs. False when
++    /// filee-rust.exe could not be asked.
++    /// </summary>
++    public static bool HandOver(ILogger log)
++    {
++        try
++        {
++            using var _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Need("FILEE_RUST_EXE"), "--check-update") { UseShellExecute = false });
++        }
++        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
++        {
++            log.LogWarning(ex, "Could not ask filee-rust.exe to update");
++            return false;
++        }
++        log.LogInformation("Filee Rust takes over the update");
++        Avalonia.Threading.Dispatcher.UIThread.Post(() => AppHost.Get<WindowService>().Main?.Close());
++        return true;
++    }
++
++    private static string Api =>
++        Environment.GetEnvironmentVariable("FILEE_RUST_UPDATE_API") is { Length: > 0 } a ? a.TrimEnd('/') : "https://api.github.com";
++
++    private static bool Testing => Api != "https://api.github.com";
++
++    private static HttpClient NewClient()
++    {
++        var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
++        http.DefaultRequestHeaders.UserAgent.ParseAdd($"FileeRust/{Need("FILEE_RUST_CURRENT").Trim()}");
++        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
++        return http;
++    }
++
++    private static async Task<(int[] Version, string Text, string Installer, long Size, string Sha256, string Url)?> FindAsync(HttpClient http, ILogger log)
 +    {
 +        var repo = Need("FILEE_RUST_UPDATE_REPO");
-+        var currentText = Need("FILEE_RUST_CURRENT").Trim();
-+        var current = ParseVersion(currentText) ?? throw new InvalidOperationException("FILEE_RUST_CURRENT is not a version");
++        var current = ParseVersion(Need("FILEE_RUST_CURRENT")) ?? throw new InvalidOperationException("FILEE_RUST_CURRENT is not a version");
 +        var machine = Need("FILEE_RUST_MACHINE").Trim();
 +        var publicKey = await File.ReadAllTextAsync(Need("FILEE_RUST_UPDATE_KEY"));
-+        var folder = Need("FILEE_RUST_UPDATE_DIR");
-+        var api = Environment.GetEnvironmentVariable("FILEE_RUST_UPDATE_API") is { Length: > 0 } a ? a.TrimEnd('/') : "https://api.github.com";
-+        var testing = api != "https://api.github.com";
-+        Directory.CreateDirectory(folder);
-+
-+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
-+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"FileeRust/{currentText}");
-+        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
++        var (api, testing) = (Api, Testing);
 +
 +        using var releases = System.Text.Json.JsonDocument.Parse(await http.GetStringAsync($"{api}/repos/{repo}/releases?per_page=10"));
 +        (int[] Version, string Text, string Installer, long Size, string Sha256, string Url)? best = null;
@@ -347,9 +389,18 @@ index b42e926..85dd1e4 100644
 +            if (best is null || Compare(version, best.Value.Version) > 0)
 +                best = (version, text, installer, root.GetProperty("size").GetInt64(), root.GetProperty("sha256").GetString() ?? "", installerUrl);
 +        }
-+        if (best is not { } b)
++        return best;
++    }
++
++    private static async Task<int> RunAsync(ILogger log)
++    {
++        var folder = Need("FILEE_RUST_UPDATE_DIR");
++        var testing = Testing;
++        Directory.CreateDirectory(folder);
++        using var http = NewClient();
++        if (await FindAsync(http, log) is not { } b)
 +        {
-+            Console.WriteLine($"current {currentText}");
++            Console.WriteLine($"current {Need("FILEE_RUST_CURRENT").Trim()}");
 +            return 0;
 +        }
 +        Console.WriteLine($"available {b.Text}");
@@ -822,6 +873,97 @@ index 9ad497a..43f25df 100644
      private readonly Mutex _mutex;
      private readonly string _name;
      private readonly CancellationTokenSource _cts = new();
+diff --git a/src/Filee.App/Services/UpdateService.cs b/src/Filee.App/Services/UpdateService.cs
+index 15662ba..2e396b0 100644
+--- a/src/Filee.App/Services/UpdateService.cs
++++ b/src/Filee.App/Services/UpdateService.cs
+@@ -360,6 +360,25 @@ private static string DefaultTargetPlatform()
+     /// </summary>
+     internal async Task<bool> RefreshAsync(bool announce, CancellationToken cancellationToken = default)
+     {
++        if (Program.Options.Hosted) // Filee Rust: its own releases, never the original's
++        {
++            try
++            {
++                var own = await FileeRustSelfUpdate.FindNewerAsync(_log);
++                await Dispatcher.UIThread.InvokeAsync(() =>
++                {
++                    Step = UpdateStep.Idle;
++                    Publish(own, announce);
++                });
++                return true;
++            }
++            catch (Exception ex) when (ex is not OutOfMemoryException)
++            {
++                _log.LogWarning("Filee Rust update check failed: {Message}", ex.Message);
++                await Dispatcher.UIThread.InvokeAsync(() => Step = UpdateStep.Failed);
++                return false;
++            }
++        }
+         try
+         {
+             var api = RepositoryUrl.TrimEnd('/').Replace("https://github.com/", "https://api.github.com/repos/", StringComparison.OrdinalIgnoreCase)
+@@ -471,6 +490,12 @@ public async Task UpdateAsync()
+     {
+         if (IsBusy)
+             return;
++        if (Program.Options.Hosted) // Filee Rust: filee-rust.exe downloads, verifies and installs it
++        {
++            if (!FileeRustSelfUpdate.HandOver(_log))
++                Step = UpdateStep.Failed;
++            return;
++        }
+         if (!InstallsItself)
+         {
+             OpenDownloadPage();
+diff --git a/src/Filee.App/Services/UpdateTexts.cs b/src/Filee.App/Services/UpdateTexts.cs
+index 13f78df..aa9b8bd 100644
+--- a/src/Filee.App/Services/UpdateTexts.cs
++++ b/src/Filee.App/Services/UpdateTexts.cs
+@@ -7,10 +7,10 @@ namespace Filee.App.Services;
+ public static class UpdateTexts
+ {
+     /// <summary>Button text: "Update" in an installed/self-updating copy (it installs by itself), "Download" in an unsupported one.</summary>
+-    public static string ButtonKey => UpdateService.CanSelfUpdate ? "update.install" : "update.download";
++    public static string ButtonKey => UpdateService.CanSelfUpdate || Program.Options.Hosted ? "update.install" : "update.download";
+ 
+     /// <summary>What the update button does, for the notice and tooltips.</summary>
+-    public static string HowKey => UpdateService.CanSelfUpdate ? "update.notice_text" : "update.notice_text_portable";
++    public static string HowKey => UpdateService.CanSelfUpdate || Program.Options.Hosted ? "update.notice_text" : "update.notice_text_portable";
+ 
+     /// <summary>
+     /// Short label for the sidebar button and the tray menu ("Update to 1.4.0", "Downloading… 42%"). The download has a
+@@ -28,7 +28,7 @@ public static class UpdateTexts
+     {
+         UpdateStep.Downloading => loc.Format("update.downloading", updates.DownloadPercent),
+         UpdateStep.Installing => loc["update.installing"],
+-        UpdateStep.Failed => loc["update.failed"],
++        UpdateStep.Failed => loc[Program.Options.Hosted ? "update.rust_failed" : "update.failed"],
+         UpdateStep.Cancelled => loc["update.cancelled"],
+         _ => null,
+     };
+diff --git a/src/Filee.App/ViewModels/Pages/AboutPageViewModel.cs b/src/Filee.App/ViewModels/Pages/AboutPageViewModel.cs
+index 9cdbe9f..1d15aca 100644
+--- a/src/Filee.App/ViewModels/Pages/AboutPageViewModel.cs
++++ b/src/Filee.App/ViewModels/Pages/AboutPageViewModel.cs
+@@ -23,7 +23,7 @@ public AboutPageViewModel(ILocalizer loc, UserDataStore store, UpdateService upd
+         _updates = updates;
+         _whatsNew = whatsNew;
+         Version = loc.Format("about.version", UpdateService.CurrentVersion);
+-        VersionBadge = "v" + UpdateService.CurrentVersion;
++        VersionBadge = "v" + UpdateService.CurrentVersion + (FileeRustSelfUpdate.OwnVersion is { } own ? $" · Rust v{own}" : ""); // Filee Rust
+         if (whatsNew?.Latest is { } deck)
+             WhatsNewText = loc.Format("whats_new.about_link", deck.DisplayVersion);
+         _checkForUpdates = store.Settings.CheckForUpdates;
+@@ -92,7 +92,7 @@ private void ShowUpdateState(string? newer, bool afterCheck = false)
+         UpdateAvailable = newer is not null && !_updates.IsBusy;
+         UpdateStatus = UpdateTexts.Status(_updates, _loc) is { } progress ? progress
+             : newer is not null ? _loc.Format("general.update_available", newer)
+-            : afterCheck ? _loc.Format("general.update_none", UpdateService.CurrentVersion)
++            : afterCheck ? _loc.Format("general.update_none", FileeRustSelfUpdate.OwnVersion is { } own ? $"Filee Rust {own}" : UpdateService.CurrentVersion)
+             : "";
+     }
+ 
 diff --git a/src/Filee.Core/Settings/UserDataStore.cs b/src/Filee.Core/Settings/UserDataStore.cs
 index f7f84f4..e288763 100644
 --- a/src/Filee.Core/Settings/UserDataStore.cs

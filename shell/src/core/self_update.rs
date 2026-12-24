@@ -334,8 +334,8 @@ fn text(key: &str) -> &'static str {
         ("installing", false) => "Updating… Filee Rust restarts when it is installed: ",
         ("updated", true) => "更新完成：",
         ("updated", false) => "Update complete: ",
-        ("after-jobs", true) => "下載好了，轉檔完成後就安裝：",
-        ("after-jobs", false) => "Downloaded; it installs once the conversions are done: ",
+        ("after-jobs", true) => "下載好了，關掉 Filee 視窗、轉檔完成後就安裝：",
+        ("after-jobs", false) => "Downloaded; it installs once Filee's windows are closed and the conversions are done: ",
         ("failed", true) => "檢查更新失敗：",
         ("failed", false) => "Update check failed: ",
         ("dev", true) => "這是開發版，不會自動更新",
@@ -424,16 +424,39 @@ pub fn check_now() {
     check(true);
 }
 
+/// Which Filee Rust this is, for the update check of a hosted Filee (its About page asks for Filee Rust's releases, not
+/// the original's, and hands an update over with `filee-rust.exe --check-update`). Empty in a development build.
+pub fn identity() -> Vec<(&'static str, std::ffi::OsString)> {
+    let (Some(current), Some(key), Ok(exe)) = (current_version(), public_key(), std::env::current_exe()) else { return Vec::new() };
+    let mut env = identity_of(&current, &key, &machine_id());
+    env.push(("FILEE_RUST_EXE", exe.into_os_string()));
+    env
+}
+
+fn identity_of(current: &str, key: &Path, machine: &str) -> Vec<(&'static str, std::ffi::OsString)> {
+    vec![
+        ("FILEE_RUST_UPDATE_REPO", REPO.into()),
+        ("FILEE_RUST_CURRENT", current.into()),
+        ("FILEE_RUST_MACHINE", machine.into()),
+        ("FILEE_RUST_UPDATE_KEY", key.into()),
+    ]
+}
+
+/// From the main window's 1.5 s poll: an update the user asked for goes in as soon as nothing is in its way (the
+/// settings window it was asked from has closed, a conversion has ended), not at the next ten-minute tick.
+pub fn install_when_free(busy: bool) {
+    if !busy && FORCE.load(Ordering::SeqCst) && !RUNNING.load(Ordering::SeqCst) {
+        tick(false);
+    }
+}
+
 /// `Filee.exe --hosted --self-update` for this version, key, machine and download folder; output on a pipe.
 pub fn command(current: &str, key: &Path, machine: &str, dir: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(crate::paths::filee_exe());
     command
         .args(["--hosted", "--self-update"])
         .current_dir(crate::paths::app_dir())
-        .env("FILEE_RUST_UPDATE_REPO", REPO)
-        .env("FILEE_RUST_CURRENT", current)
-        .env("FILEE_RUST_MACHINE", machine)
-        .env("FILEE_RUST_UPDATE_KEY", key)
+        .envs(identity_of(current, key, machine))
         .env("FILEE_RUST_UPDATE_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -583,6 +606,16 @@ mod tests {
         for bad in ["", "2", "2.2-rust.1", "2.2.0-beta.1", "2.2.0-rust.x", "2.2.0.1-rust.1", "v1.9", "1.9.0.1", "1.x"] {
             assert_eq!(parse_version(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_hosted_filee_is_told_whose_releases_to_look_for() {
+        let env = identity_of("1.11", Path::new(r"C:\k\update.pub"), "AAAA-BBBB");
+        let get = |name: &str| env.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string_lossy().into_owned());
+        assert_eq!(get("FILEE_RUST_UPDATE_REPO").as_deref(), Some(REPO));
+        assert_eq!(get("FILEE_RUST_CURRENT").as_deref(), Some("1.11"));
+        // A development build has no version.txt: its hosted Filee gets nothing and finds no update.
+        assert!(identity().is_empty());
     }
 
     #[test]

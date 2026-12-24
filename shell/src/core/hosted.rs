@@ -79,7 +79,7 @@ fn spawn(args: &[String]) {
         warn!("Filee.exe not found at {}", exe.display());
         return;
     }
-    match Command::new(&exe).args(args).current_dir(crate::paths::app_dir()).spawn() {
+    match Command::new(&exe).args(args).envs(crate::core::self_update::identity()).current_dir(crate::paths::app_dir()).spawn() {
         Ok(child) => {
             info!("Started hosted Filee: {}", args.join(" "));
             SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).push((child, Instant::now()));

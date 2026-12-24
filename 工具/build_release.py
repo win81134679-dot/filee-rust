@@ -30,8 +30,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "1.10"  # 2026-12-25: upstream 2.8.0 (from 2.2.0)
-# Before: 1.9 own version numbers, a PDF donut the user arranged gets no new groups; 2.2.0-rust.9 PDF toolbox name, update notices; 8 PDF merge / split group; 7 installer is our fork of upstream's
+VERSION = "1.11"  # 2026-12-25: the settings window updates Filee Rust, not the original Filee
+# Before: 1.10 upstream 2.8.0; 1.9 own version numbers, a PDF donut the user arranged gets no new groups; 2.2.0-rust.9 PDF toolbox name, update notices; 8 PDF merge / split group; 7 installer is our fork of upstream's
 # Avalonia Setup; 6 save-race crash fix and bug sweep; 5 self-update; 4 renamed to Filee Rust; 3 PDF Office group;
 # 2 empty-donut fix.
 UPSTREAM = ROOT / "upstream"
@@ -66,6 +66,14 @@ def run(cmd: list, cwd: Path | None = None, env: dict | None = None, quiet: bool
     if not quiet and out.stdout.strip():
         print("\n".join(out.stdout.strip().splitlines()[-8:]))
     return out.stdout
+
+
+def cli_env() -> dict:
+    """For every filee-cli run of the build: an empty data folder. The CLI upgrades the settings it finds, and the user's
+    own (%APPDATA%\\Filee) must not be upgraded before the Filee Rust installed here is (2026-12-25: it was)."""
+    folder = BUILD / "cli-data"
+    folder.mkdir(parents=True, exist_ok=True)
+    return dict(os.environ, FILEE_DATA_DIR=str(folder))
 
 
 def git(*args: str, quiet: bool = True) -> str:
@@ -272,11 +280,11 @@ def smoke(tag: str) -> None:
     portable = [n for n in ("filee.portable", "data") if (STAGE / "app" / n).exists()]
     if portable:
         raise Fail(f"the stage has app\\{portable[0]} (portable mode): Filee would not use %APPDATA%\\Filee")
-    version = run([str(cli), "version"], quiet=True).strip()
+    version = run([str(cli), "version"], quiet=True, env=cli_env()).strip()
     if tag[1:] not in version:
         raise Fail(f"staged filee-cli says '{version}', expected {tag}")
     print(f"filee-cli: {version}")
-    report = run([str(STAGE / "filee-rust.exe"), "--selftest"], quiet=True)
+    report = run([str(STAGE / "filee-rust.exe"), "--selftest"], quiet=True, env=cli_env())
     print(report.strip())
     if not report.strip().endswith("PASS"):
         raise Fail("filee-rust --selftest failed")
@@ -346,7 +354,7 @@ def main() -> int:
 
         # The shell embeds this version's format table (core/formats_default.txt): regenerate it from the CLI.
         table = SHELL / "src" / "core" / "formats_default.txt"
-        fresh = run([str(portable / "filee-cli.exe"), "formats"], quiet=True).replace("\r\n", "\n")
+        fresh = run([str(portable / "filee-cli.exe"), "formats"], quiet=True, env=cli_env()).replace("\r\n", "\n")
         if fresh.strip() and (not table.exists() or table.read_text(encoding="utf-8").replace("\r\n", "\n") != fresh):
             table.write_text(fresh, encoding="utf-8", newline="\n")
             print("formats_default.txt regenerated for", tag)
