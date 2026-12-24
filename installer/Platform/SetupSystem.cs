@@ -17,6 +17,14 @@ public interface ISetupSystem
     /// <summary>Runs a program without a window and waits; the exit code, or -1 when it failed or took too long.</summary>
     int RunAndWait(string executable, string arguments, TimeSpan timeout);
 
+    /// <summary>
+    /// Like <see cref="RunAndWait"/>, but never with administrator rights: an elevated Setup runs the program as the
+    /// user signed in to Windows (Explorer's token). -1 also when that isn't possible: it is not run at all then.
+    /// For programs in folders that user can change (the original Filee, an install folder of their choosing), which
+    /// must not get Setup's rights.
+    /// </summary>
+    int RunAsSignedInUser(string executable, string arguments, TimeSpan timeout);
+
     IReadOnlyList<RunningProgram> ProgramsIn(string folder);
 
     void Kill(int processId);
@@ -60,6 +68,31 @@ public class WindowsSetupSystem(SetupLog log) : ISetupSystem
             return -1;
         }
     }
+
+    /// <summary>
+    /// No fallback to Setup's own rights: a program that can't be started as the signed-in user is not run. The caller
+    /// ends what still runs from the install folder anyway.
+    /// </summary>
+    public virtual int RunAsSignedInUser(string executable, string arguments, TimeSpan timeout)
+    {
+        if (!Elevated)
+            return RunAndWait(executable, arguments, timeout);
+        if (!IsProgram(executable))
+        {
+            Log.Warn($"Not running {executable}: it is not a Windows program");
+            return -1;
+        }
+        var started = TryRunAsShellUser(executable, arguments, timeout, out var exitCode, out var error);
+        if (error is not null)
+            Log.Warn($"{Path.GetFileName(executable)} {arguments} as the signed-in user: {error}");
+        return started ? exitCode : -1;
+    }
+
+    /// <summary>Whether Setup has administrator rights (tests say so without having them).</summary>
+    protected virtual bool Elevated => NativeMethods.IsElevated();
+
+    protected virtual bool TryRunAsShellUser(string executable, string arguments, TimeSpan timeout, out int exitCode, out string? error) =>
+        NativeMethods.RunAsShellUser(executable, arguments, Path.GetDirectoryName(executable) ?? "", timeout, out exitCode, out error);
 
     private static bool IsProgram(string path)
     {
@@ -140,6 +173,9 @@ public class WindowsSetupSystem(SetupLog log) : ISetupSystem
 public sealed class SandboxSetupSystem(SetupLog log, string dataFolder) : WindowsSetupSystem(log)
 {
     public override void DeleteAtRestart(string path) => Log.Info($"Sandbox: would delete {path} at the next restart");
+
+    // Keeps FILEE_DATA_DIR, which the signed-in user's own start of a program wouldn't have.
+    public override int RunAsSignedInUser(string executable, string arguments, TimeSpan timeout) => RunAndWait(executable, arguments, timeout);
 
     protected override ProcessStartInfo CreateStartInfo(string executable, string arguments)
     {

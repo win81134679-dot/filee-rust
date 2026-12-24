@@ -3,12 +3,13 @@
 //! OWNER: donut module. Public API used by main.rs, keep these signatures:
 //! - `init()`: register the window class and the OLE drop target (UI thread, after `OleInitialize`).
 //! - `set_style(palette, donut_settings)`: colours and settings.json's `donut` (outerRadius, holeRatio, opacity,
-//!   flipKey, flipWithWheel).
+//!   flipKey, flipWithWheel, showCaptions).
 //! - `set_faces_provider(f)`: how the donut gets its slices once the files are known (drag mode learns them on
 //!   DragEnter). main.rs passes a closure over `core::profiles::faces_for`.
-//! - `show_for_drag(x, y)`: drag mode, before the files are known (OLE drop target, never activated).
+//! - `show_for_drag(x, y, back)`: drag mode, before the files are known (OLE drop target, never activated).
+//!   `back`: open on the back face once the files enter, when it has something for them.
 //! - `on_drag_gesture_ended()`: the drag's mouse button went up.
-//! - `show_for_files(x, y, files)`: click mode (selection gesture, Explorer verb, later launch).
+//! - `show_for_files(x, y, files, back)`: click mode (selection gesture, Explorer verb, later launch).
 //! - `flip()`: turn to the other face.
 //! - `is_open()`, `close()`.
 //!
@@ -47,16 +48,16 @@ pub fn set_faces_provider(provider: FacesProvider) {
     window::set_faces_provider(provider);
 }
 
-pub fn show_for_drag(x: i32, y: i32) {
-    window::show_for_drag(x, y);
+pub fn show_for_drag(x: i32, y: i32, back: bool) {
+    window::show_for_drag(x, y, back);
 }
 
 pub fn on_drag_gesture_ended() {
     window::on_drag_gesture_ended();
 }
 
-pub fn show_for_files(x: i32, y: i32, files: Vec<PathBuf>) {
-    window::show_for_files(x, y, files);
+pub fn show_for_files(x: i32, y: i32, files: Vec<PathBuf>, back: bool) {
+    window::show_for_files(x, y, files, back);
 }
 
 pub fn flip() {

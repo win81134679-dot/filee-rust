@@ -2,13 +2,14 @@
 //!
 //! One thread per enabled rule polls its folder every second (no change notifications: polling cannot overflow and
 //! costs a directory listing). A file is converted once it has stayed unchanged for 2 s and opens exclusively; each
-//! ready batch is one CLI run (per subfolder when the rule includes subfolders, so the folder structure carries into
+//! ready batch (failed files get one more turn 10 s later) is one CLI run (per subfolder when the rule includes subfolders, so the folder structure carries into
 //! the output as upstream's "keep folders from" does). Rules that rename outputs, or whose preset replaces the
 //! original, run with a temporary data folder holding a presets.json with an adjusted copy of the preset. Results
 //! written inside the watched tree are remembered in `.filee-watch-<hash>.json`, in upstream's format, so a restart
 //! does not convert them again.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,12 @@ use crate::{info, warn};
 
 /// How long a file must stay unchanged (Windows: 2 s).
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long a file that starts with nothing but zeros may wait for its data (see [`has_data_at_start`]).
+const NO_DATA_LIMIT: Duration = Duration::from_secs(30);
+/// How long a file that failed waits for its one retry.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Upstream's "Copy to folder" works under `.filee-copy-….tmp` until a copy is complete.
+const COPY_WORK_PREFIX: &str = ".filee-copy-";
 const TICK: Duration = Duration::from_secs(1);
 const DEFAULT_OUTPUT_NAME: &str = "converted";
 const ORIGINALS_NAME: &str = "originals";
@@ -249,6 +256,10 @@ pub struct Watcher {
     pending: HashMap<String, (PathBuf, Candidate)>,
     /// `path|length|ticks` of files already handed to a conversion.
     handled: HashSet<String>,
+    /// The version each file was taken at (by path): only that one is moved to `originals` afterwards.
+    picked: HashMap<String, Stat>,
+    /// `path|length|ticks` of files that had their retry.
+    retried: HashSet<String>,
     results: GeneratedOutputs,
     started: bool,
     include: NameFilter,
@@ -258,7 +269,17 @@ impl Watcher {
     pub fn new(rule: Rule) -> Watcher {
         let results = GeneratedOutputs::load(&rule);
         let include = NameFilter::of(&rule.include);
-        Watcher { rule, known: HashMap::new(), pending: HashMap::new(), handled: HashSet::new(), results, started: false, include }
+        Watcher {
+            rule,
+            known: HashMap::new(),
+            pending: HashMap::new(),
+            handled: HashSet::new(),
+            picked: HashMap::new(),
+            retried: HashSet::new(),
+            results,
+            started: false,
+            include,
+        }
     }
 
     pub fn folder_exists(&self) -> bool {
@@ -301,7 +322,7 @@ impl Watcher {
         self.known.retain(|k, _| seen.contains(k));
     }
 
-    /// The pending files that are complete: unchanged for the settle time and openable exclusively.
+    /// The pending files that are complete: unchanged for the settle time, openable exclusively and holding data.
     pub fn take_ready(&mut self, now: Instant) -> Vec<PathBuf> {
         let mut ready = Vec::new();
         let mut done: Vec<String> = Vec::new();
@@ -315,12 +336,14 @@ impl Watcher {
                 cand.stat = current;
                 cand.stable_since = now;
             }
-            if now.saturating_duration_since(cand.stable_since) < SETTLE || !can_open_exclusively(path) {
+            let stable = now.saturating_duration_since(cand.stable_since);
+            if stable < SETTLE || !can_open_exclusively(path) || (stable < NO_DATA_LIMIT && !has_data_at_start(path)) {
                 continue;
             }
             done.push(key.clone());
             let s = current.expect("checked");
-            if self.handled.insert(format!("{key}|{}|{}", s.len, s.ticks)) {
+            if self.handled.insert(version_key(key, s)) {
+                self.picked.insert(key.clone(), s);
                 ready.push(path.clone());
             }
         }
@@ -331,7 +354,21 @@ impl Watcher {
         ready
     }
 
-    /// After a batch: remember results inside the tree, and move converted sources to `originals`.
+    /// Gives a file that did not convert one more turn after [`RETRY_AFTER`]: nothing else would look at it again
+    /// before it changes, while what stopped it may have lasted only a moment.
+    fn retry_once(&mut self, path: &Path, now: Instant) {
+        let Some(s) = stat_of(path) else { return };
+        let key = util::path_key(path);
+        let version = version_key(&key, s);
+        if !self.retried.insert(version.clone()) {
+            return;
+        }
+        info!("Watch folder {}: {} didn't convert; trying it once more", self.rule.folder.display(), path.display());
+        self.handled.remove(&version);
+        self.pending.insert(key, (path.to_path_buf(), Candidate { stat: Some(s), stable_since: now + RETRY_AFTER }));
+    }
+
+    /// After a batch: remember results inside the tree, move converted sources to `originals`, retry failed ones.
     pub fn finish_batch(&mut self, outcome: &Outcome) {
         let rule = &self.rule;
         let out_folder = rule.resolved_output();
@@ -343,7 +380,7 @@ impl Watcher {
                     changed |= self.results.remember(output);
                 }
                 if let Some(s) = stat_of(output) {
-                    self.handled.insert(format!("{}|{}|{}", util::path_key(output), s.len, s.ticks));
+                    self.handled.insert(version_key(&util::path_key(output), s));
                 }
             }
         }
@@ -352,9 +389,23 @@ impl Watcher {
                 warn!("Could not save the watch state for {}: {e}", rule.folder.display());
             }
         }
-        if rule.move_originals {
-            for r in outcome.results.iter().filter(|r| r.state == FileState::Done) {
-                move_to_originals(rule, &r.source);
+        let now = Instant::now();
+        for r in &outcome.results {
+            match r.state {
+                FileState::Done if self.rule.move_originals => {
+                    // A file written again (or put back to an older version) while it converted is not the one that
+                    // was converted: moving it would take it away before its turn.
+                    let key = util::path_key(&r.source);
+                    match (self.picked.get(&key), stat_of(&r.source)) {
+                        (Some(picked), Some(current)) if current != *picked => {
+                            let candidate = Candidate { stat: Some(current), stable_since: now };
+                            self.pending.insert(key, (r.source.clone(), candidate));
+                        }
+                        _ => move_to_originals(&self.rule, &r.source),
+                    }
+                }
+                FileState::Failed => self.retry_once(&r.source, now),
+                _ => {}
             }
         }
     }
@@ -392,6 +443,20 @@ fn stat_from(meta: &std::fs::Metadata) -> Option<Stat> {
     Some(Stat { len: meta.len(), ticks: util::filetime_of(meta.modified().ok()?) + TICKS_1601 })
 }
 
+fn version_key(path_key: &str, s: Stat) -> String {
+    format!("{path_key}|{}|{}", s.len, s.ticks)
+}
+
+/// False while the first 4 KB are all zeros: a program can reserve a file's full size and write to it later, and in
+/// between it keeps its size and time and opens without sharing.
+fn has_data_at_start(path: &Path) -> bool {
+    let mut start = Vec::with_capacity(4096);
+    match std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut start)) {
+        Ok(_) => start.is_empty() || start.iter().any(|b| *b != 0),
+        Err(_) => false,
+    }
+}
+
 fn can_open_exclusively(path: &Path) -> bool {
     std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_ok()
 }
@@ -403,9 +468,21 @@ pub fn should_ignore(path: &Path, rule: &Rule, include: &NameFilter, table: &For
     if name.is_empty()
         || name.starts_with("~$")
         || name.starts_with('.')
+        // "sketch.kra~": the previous save, written next to the file.
+        || name.ends_with('~')
         || SYSTEM_FILES.contains(&lower.as_str())
         || TEMPORARY_EXTENSIONS.iter().any(|e| lower.ends_with(e))
     {
+        return true;
+    }
+    // Programs rewrite plan.bak on every save of plan.dwg: converted only when one of the rule's patterns asks for it.
+    if lower.ends_with(".bak") && !rule.include.iter().any(|p| p.to_lowercase().contains("bak")) {
+        return true;
+    }
+    if path.components().any(|c| {
+        let part = c.as_os_str().to_string_lossy();
+        part.starts_with(COPY_WORK_PREFIX) && part.ends_with(".tmp")
+    }) {
         return true;
     }
     let out = rule.resolved_output();
@@ -419,7 +496,8 @@ pub fn should_ignore(path: &Path, rule: &Rule, include: &NameFilter, table: &For
     if !rule.include_subfolders && !path.parent().is_some_and(|p| util::same_folder(p, &rule.folder)) {
         return true;
     }
-    if table.detect(path).is_none() {
+    // A program ("exe": .exe, .dll) would be read as its icon, and "move originals" would move the installer away.
+    if table.detect(path).is_none_or(|f| f.id == "exe") {
         return true;
     }
     if !include.matches(&name) {
@@ -479,6 +557,7 @@ pub(crate) fn run_batch(watcher: &mut Watcher, files: Vec<PathBuf>) {
     let rule = watcher.rule.clone();
     let Some(preset) = store::find_preset(&rule.preset_id) else {
         warn!("Watch folder {}: preset '{}' not found; skipping {} file(s)", rule.folder.display(), rule.preset_id, files.len());
+        files.iter().for_each(|f| watcher.retry_once(f, Instant::now()));
         return;
     };
     if matches!(preset.get("kind").and_then(Value::as_str), Some(k) if !k.eq_ignore_ascii_case("convert")) {
@@ -527,6 +606,7 @@ pub(crate) fn run_batch(watcher: &mut Watcher, files: Vec<PathBuf>) {
         }],
         (Plan::Ephemeral { .. }, None) => {
             warn!("Watch folder {}: could not prepare the temporary data folder", rule.folder.display());
+            files.iter().for_each(|f| watcher.retry_once(f, Instant::now()));
             return;
         }
     };
@@ -934,6 +1014,119 @@ mod tests {
         assert!(!should_ignore(&dir.join("a.png"), &same, &all, table));
         // Include patterns.
         assert!(should_ignore(&dir.join("a.png"), &r, &NameFilter::of(&["*.heic".into()]), table));
+    }
+
+    #[test]
+    fn backups_programs_and_unfinished_copies_are_ignored() {
+        let dir = scratch("watch-ignore-280");
+        let table = FormatTable::embedded();
+        let mut r = rule(&dir);
+        r.include_subfolders = true;
+        let all = NameFilter::of(&[]);
+        let touch = |rel: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        // "sketch.kra~": the previous save, next to the file.
+        assert!(should_ignore(&touch("sketch.kra~"), &r, &all, table));
+        // Programs would be read as their icon.
+        assert!(should_ignore(&touch("setup.exe"), &r, &all, table));
+        assert!(should_ignore(&touch("lib.DLL"), &r, &all, table));
+        // A .bak only when a pattern of the rule asks for .bak ("plan*" matches the name but does not ask).
+        let bak = touch("plan.bak");
+        assert!(should_ignore(&bak, &r, &all, table));
+        let mut plans = r.clone();
+        plans.include = vec!["plan*".into()];
+        assert!(should_ignore(&bak, &plans, &NameFilter::of(&plans.include), table));
+        plans.include = vec!["*.BAK".into()];
+        assert!(!should_ignore(&bak, &plans, &NameFilter::of(&plans.include), table));
+        // Filee's "Copy to folder" works in ".filee-copy-….tmp" until the copy is complete.
+        assert!(should_ignore(&touch(".filee-copy-dir-0123.tmp/photo.png"), &r, &all, table));
+        assert!(!should_ignore(&touch("sub.tmp/photo.png"), &r, &all, table));
+    }
+
+    fn outcome(results: &[(&Path, FileState)]) -> Outcome {
+        Outcome {
+            id: 0,
+            status: crate::model::JobStatus {
+                id: 0,
+                title: String::new(),
+                preset_id: "to-png".into(),
+                total: results.len(),
+                done: 0,
+                failed: 0,
+                state: crate::model::JobState::Completed,
+                outputs: vec![],
+                errors: vec![],
+            },
+            results: results
+                .iter()
+                .map(|(p, state)| jobs::FileResult { source: p.to_path_buf(), state: *state, outputs: vec![], error: None })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_still_all_zeros_waits_for_its_data() {
+        let dir = scratch("watch-zeros");
+        let mut w = Watcher::new(rule(&dir));
+        let t0 = Instant::now();
+        w.scan(t0);
+        // A program that reserved the size and has not written yet.
+        let file = dir.join("a.png");
+        std::fs::write(&file, vec![0u8; 10_000]).unwrap();
+        w.scan(t0);
+        assert!(w.take_ready(t0 + Duration::from_secs(5)).is_empty());
+        assert!(w.take_ready(t0 + Duration::from_secs(29)).is_empty());
+        // Some formats do start with zeros: after 30 s it goes all the same.
+        assert_eq!(w.take_ready(t0 + Duration::from_secs(31)), vec![file]);
+    }
+
+    #[test]
+    fn a_failed_file_gets_one_more_turn_ten_seconds_later() {
+        let dir = scratch("watch-retry");
+        let mut w = Watcher::new(rule(&dir));
+        let t0 = Instant::now();
+        w.scan(t0);
+        let file = dir.join("a.png");
+        std::fs::write(&file, b"data").unwrap();
+        w.scan(t0);
+        assert_eq!(w.take_ready(t0 + Duration::from_secs(3)), vec![file.clone()]);
+        let failed = outcome(&[(&file, FileState::Failed)]);
+        let now = Instant::now();
+        w.finish_batch(&failed);
+        assert!(w.take_ready(now + Duration::from_secs(5)).is_empty(), "not at once");
+        assert_eq!(w.take_ready(now + Duration::from_secs(20)), vec![file.clone()]);
+        // It fails again: no third turn.
+        let now = Instant::now();
+        w.finish_batch(&failed);
+        w.scan(now);
+        assert!(w.take_ready(now + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn only_the_version_that_was_converted_moves_to_originals() {
+        let dir = scratch("watch-changed-original");
+        let mut r = rule(&dir);
+        r.move_originals = true;
+        let mut w = Watcher::new(r);
+        let t0 = Instant::now();
+        let file = dir.join("a.png");
+        std::fs::write(&file, b"first").unwrap();
+        w.scan(t0);
+        assert_eq!(w.take_ready(t0 + Duration::from_secs(3)), vec![file.clone()]);
+        // Written again while the first version was converting.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&file, b"second version").unwrap();
+        let now = Instant::now();
+        w.finish_batch(&outcome(&[(&file, FileState::Done)]));
+        assert!(file.exists(), "the new version stays for its own turn");
+        assert_eq!(w.take_ready(now + Duration::from_secs(20)), vec![file.clone()]);
+        w.finish_batch(&outcome(&[(&file, FileState::Done)]));
+        assert!(!file.exists());
+        assert!(dir.join("originals").join("a.png").exists());
     }
 
     #[test]

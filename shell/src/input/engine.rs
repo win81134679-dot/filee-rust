@@ -19,7 +19,7 @@ pub const WHEEL_QUIET: Duration = Duration::from_millis(300);
 pub enum Raw {
     Move { x: i32, y: i32, mods: u8, held: Button },
     Down { button: Button, x: i32, y: i32, mods: u8 },
-    Up { x: i32, y: i32 },
+    Up { button: Button, x: i32, y: i32 },
     Key { vk: u32, down: bool, mods: u8 },
     /// One notch of the vertical wheel.
     Wheel,
@@ -137,9 +137,9 @@ impl Engine {
                 let o = self.detector.mouse_down(button, x, y, mods, now_ms, scope);
                 out.extend(self.convert(o, now));
             }
-            Raw::Up { x, y } => {
+            Raw::Up { button, x, y } => {
                 self.pending_hold = None;
-                let o = self.detector.mouse_up(x, y);
+                let o = self.detector.mouse_up(button, x, y);
                 out.extend(self.convert(o, now));
             }
             Raw::Key { vk, down, mods } => {
@@ -176,9 +176,10 @@ impl Engine {
         let mut events = Vec::new();
         for o in outputs {
             match o {
-                Output::DragStarted { x, y } => events.push(InputEvent::DragStarted { x, y }),
+                Output::DragStarted { x, y, back } => events.push(InputEvent::DragStarted { x, y, back }),
                 Output::DragEnded { .. } => events.push(InputEvent::DragEnded),
-                Output::Selection { x, y } => events.push(InputEvent::SelectionGesture { x, y }),
+                Output::Selection { x, y, back } => events.push(InputEvent::SelectionGesture { x, y, back }),
+                Output::Click { x, y } => events.push(InputEvent::ClickGesture { x, y }),
                 Output::HoldTimer { token, ms } => {
                     self.pending_hold = Some((token, now + Duration::from_millis(ms as u64)));
                 }
@@ -252,9 +253,26 @@ mod tests {
         assert!(e.handle(Raw::Down { button: Button::Left, x: 0, y: 0, mods: CTRL }, t0, false, &mut s).is_empty());
         assert_eq!(
             e.handle(Raw::Move { x: 10, y: 0, mods: CTRL, held: Button::Left }, ms(t0, 5), false, &mut s),
-            vec![InputEvent::DragStarted { x: 10, y: 0 }]
+            vec![InputEvent::DragStarted { x: 10, y: 0, back: false }]
         );
-        assert_eq!(e.handle(Raw::Up { x: 10, y: 0 }, ms(t0, 50), false, &mut s), vec![InputEvent::DragEnded]);
+        assert_eq!(e.handle(Raw::Up { button: Button::Left, x: 10, y: 0 }, ms(t0, 50), false, &mut s), vec![InputEvent::DragEnded]);
+    }
+
+    #[test]
+    fn click_gesture_posts_its_press_position_and_gestures_carry_their_face() {
+        let (mut e, t0) = engine(json!({}));
+        let mut s = yes;
+        e.handle(Raw::Down { button: Button::Left, x: 3, y: 4, mods: CTRL | ALT }, t0, false, &mut s);
+        assert_eq!(
+            e.handle(Raw::Up { button: Button::Left, x: 5, y: 4 }, ms(t0, 50), false, &mut s),
+            vec![InputEvent::ClickGesture { x: 3, y: 4 }]
+        );
+        let (mut e, t0) = engine(json!({"triggers":[{"kind":"Drag","modifiers":"Ctrl","button":"Left","face":"Back"}]}));
+        e.handle(Raw::Down { button: Button::Left, x: 0, y: 0, mods: CTRL }, t0, false, &mut s);
+        assert_eq!(
+            e.handle(Raw::Move { x: 10, y: 0, mods: CTRL, held: Button::Left }, ms(t0, 5), false, &mut s),
+            vec![InputEvent::DragStarted { x: 10, y: 0, back: true }]
+        );
     }
 
     #[test]
@@ -264,7 +282,7 @@ mod tests {
         e.handle(Raw::Down { button: Button::Left, x: 7, y: 8, mods: CTRL }, t0, false, &mut s);
         assert_eq!(e.next_deadline(), Some(ms(t0, 400)));
         assert!(e.tick(ms(t0, 399)).is_empty());
-        assert_eq!(e.tick(ms(t0, 400)), vec![InputEvent::SelectionGesture { x: 7, y: 8 }]);
+        assert_eq!(e.tick(ms(t0, 400)), vec![InputEvent::SelectionGesture { x: 7, y: 8, back: false }]);
         assert_eq!(e.next_deadline(), None);
     }
 
@@ -273,8 +291,8 @@ mod tests {
         let (mut e, t0) = engine(json!({"triggers":[{"kind":"Hold","modifiers":"Ctrl","button":"Left","holdMilliseconds":400}]}));
         let mut s = yes;
         e.handle(Raw::Down { button: Button::Left, x: 7, y: 8, mods: CTRL }, t0, false, &mut s);
-        let out = e.handle(Raw::Up { x: 7, y: 8 }, ms(t0, 450), false, &mut s);
-        assert_eq!(out, vec![InputEvent::SelectionGesture { x: 7, y: 8 }]);
+        let out = e.handle(Raw::Up { button: Button::Left, x: 7, y: 8 }, ms(t0, 450), false, &mut s);
+        assert_eq!(out, vec![InputEvent::SelectionGesture { x: 7, y: 8, back: false }]);
     }
 
     #[test]
@@ -282,7 +300,7 @@ mod tests {
         let (mut e, t0) = engine(json!({"triggers":[{"kind":"Hold","modifiers":"Ctrl","button":"Left","holdMilliseconds":400}]}));
         let mut s = yes;
         e.handle(Raw::Down { button: Button::Left, x: 7, y: 8, mods: CTRL }, t0, false, &mut s);
-        assert!(e.handle(Raw::Up { x: 7, y: 8 }, ms(t0, 100), false, &mut s).is_empty());
+        assert!(e.handle(Raw::Up { button: Button::Left, x: 7, y: 8 }, ms(t0, 100), false, &mut s).is_empty());
         assert_eq!(e.next_deadline(), None);
         assert!(e.tick(ms(t0, 1000)).is_empty());
     }
@@ -293,7 +311,7 @@ mod tests {
         e.set_last_position(11, 22);
         let mut s = yes;
         let down = Raw::Key { vk: VK_SPACE, down: true, mods: CTRL | ALT };
-        assert_eq!(e.handle(down, t0, false, &mut s), vec![InputEvent::SelectionGesture { x: 11, y: 22 }]);
+        assert_eq!(e.handle(down, t0, false, &mut s), vec![InputEvent::SelectionGesture { x: 11, y: 22, back: false }]);
         assert!(e.handle(down, ms(t0, 500), false, &mut s).is_empty());
         assert!(e.handle(down, ms(t0, 530), false, &mut s).is_empty());
         e.handle(Raw::Key { vk: VK_SPACE, down: false, mods: CTRL | ALT }, ms(t0, 600), false, &mut s);

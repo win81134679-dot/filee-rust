@@ -1,7 +1,9 @@
 // Win32 functions Setup calls (source-generated P/Invoke, trim- and AOT-safe).
 
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.Principal;
 
 namespace Filee.Setup.Platform;
 
@@ -15,9 +17,12 @@ internal static partial class NativeMethods
     private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
     private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
     private const uint TOKEN_ADJUST_SESSIONID = 0x0100;
+    private const int TokenElevationType = 18;
+    private const int TokenElevationTypeFull = 2;
     private const int TokenElevation = 20;
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
+    private const uint WAIT_OBJECT_0 = 0;
     private const int HWND_BROADCAST = 0xFFFF;
     private const uint WM_SETTINGCHANGE = 0x001A;
     private const uint SMTO_ABORTIFHUNG = 0x0002;
@@ -73,6 +78,17 @@ internal static partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool CreateProcessWithToken(nint token, uint logonFlags, string? application, char* commandLine,
         uint creationFlags, nint environment, string? currentDirectory, StartupInfo* startupInfo, ProcessInformation* processInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial uint WaitForSingleObject(nint handle, uint milliseconds);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetExitCodeProcess(nint process, out uint exitCode);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TerminateProcess(nint process, uint exitCode);
 
     [LibraryImport("user32.dll")]
     private static partial nint GetShellWindow();
@@ -151,24 +167,87 @@ internal static partial class NativeMethods
     }
 
     /// <summary>
+    /// True when the rights come from a prompt (or "Run as administrator"): this user's other programs don't have them.
+    /// False with UAC off or for the built-in Administrator, where everything the user runs has the same rights.
+    /// </summary>
+    public static unsafe bool IsElevatedByPrompt()
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out var token))
+            return true; // can't tell: the stricter answer
+        try
+        {
+            int type = 0;
+            return !GetTokenInformation(token, TokenElevationType, &type, sizeof(int), out _) || type == TokenElevationTypeFull;
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    /// <summary>
     /// Starts a program with Explorer's rights: with the token of the desktop's process (the signed-in user, not
     /// elevated). For an elevated Setup that nobody unelevated started (run "as administrator", a package manager).
     /// </summary>
-    public static unsafe bool StartAsShellUser(string executable, string arguments, string workingFolder, out string? error)
+    public static bool StartAsShellUser(string executable, string arguments, string workingFolder, out string? error)
+    {
+        if (!CreateAsShellUser(executable, arguments, workingFolder, out var process, out error))
+            return false;
+        CloseHandle(process);
+        return true;
+    }
+
+    /// <summary>
+    /// Like <see cref="StartAsShellUser"/>, and waits: false when it could not be started. A program that takes longer
+    /// than <paramref name="timeout"/> is ended and has exit code -1.
+    /// </summary>
+    public static bool RunAsShellUser(string executable, string arguments, string workingFolder, TimeSpan timeout, out int exitCode, out string? error)
+    {
+        exitCode = -1;
+        if (!CreateAsShellUser(executable, arguments, workingFolder, out var process, out error))
+            return false;
+        try
+        {
+            if (WaitForSingleObject(process, (uint)timeout.TotalMilliseconds) != WAIT_OBJECT_0)
+            {
+                error = $"It did not finish within {timeout.TotalSeconds:0} s";
+                TerminateProcess(process, 1);
+                WaitForSingleObject(process, 5000);
+            }
+            else if (GetExitCodeProcess(process, out var code))
+            {
+                exitCode = (int)code;
+            }
+            return true;
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
+    }
+
+    /// <summary>The process of the Explorer desktop, or 0 with the reason.</summary>
+    private static nint OpenShellProcess(out string? error)
     {
         error = null;
         var desktop = GetShellWindow();
         if (desktop == 0 || GetWindowThreadProcessId(desktop, out var shellId) == 0 || shellId == 0)
         {
             error = "There is no Explorer desktop.";
-            return false;
+            return 0;
         }
         var shell = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shellId);
         if (shell == 0)
-        {
             error = $"OpenProcess: {Marshal.GetLastPInvokeError()}";
+        return shell;
+    }
+
+    private static unsafe bool CreateAsShellUser(string executable, string arguments, string workingFolder, out nint process, out string? error)
+    {
+        process = 0;
+        var shell = OpenShellProcess(out error);
+        if (shell == 0)
             return false;
-        }
         nint shellToken = 0, token = 0;
         try
         {
@@ -191,7 +270,7 @@ internal static partial class NativeMethods
                 }
             }
             CloseHandle(info.Thread);
-            CloseHandle(info.Process);
+            process = info.Process;
             return true;
         }
         finally
@@ -207,6 +286,53 @@ internal static partial class NativeMethods
     public static void BroadcastEnvironmentChange() =>
         SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000, out _);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public nint SecurityDescriptor;
+        public int InheritHandle;
+    }
+
+    [LibraryImport("advapi32.dll", EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW", SetLastError = true,
+        StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptor(string sddl, uint revision, out nint descriptor, nint size);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateDirectoryW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool CreateDirectory(string path, SecurityAttributes* attributes);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint LocalFree(nint memory);
+
+    /// <summary>
+    /// Creates a new folder, with the security of <paramref name="sddl"/> from the start when given (else the inherited
+    /// one). Unlike Directory.CreateDirectory it fails when something is there already, so the folder is always this
+    /// process's own and never one somebody else made first.
+    /// </summary>
+    /// <exception cref="Win32Exception">The folder exists or can't be created.</exception>
+    public static unsafe void CreateNewFolder(string path, string? sddl)
+    {
+        nint descriptor = 0;
+        if (sddl is not null && !ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out descriptor, 0))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        try
+        {
+            var attributes = new SecurityAttributes { Length = sizeof(SecurityAttributes), SecurityDescriptor = descriptor };
+            if (!CreateDirectory(path, sddl is null ? null : &attributes))
+            {
+                var error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(error, $"Could not create {path}: {new Win32Exception(error).Message}");
+            }
+        }
+        finally
+        {
+            if (descriptor != 0)
+                LocalFree(descriptor);
+        }
+    }
+
     /// <summary>The Windows display language, e.g. "ko-KR" (with InvariantGlobalization .NET can't tell).</summary>
     public static unsafe string UiLanguage()
     {
@@ -216,5 +342,112 @@ internal static partial class NativeMethods
             return new string(buffer, 0, length - 1);
         length = GetUserDefaultLocaleName(buffer, 85);
         return length > 1 ? new string(buffer, 0, length - 1) : "en-US";
+    }
+
+    // ───────────────────────── Folders only administrators can change (ElevatedCopy) ─────────────────────────
+
+    public const uint FILE_WRITE_DATA = 0x0002;
+    public const uint FILE_ADD_FILE = 0x0002;
+    public const uint FILE_APPEND_DATA = 0x0004;
+    public const uint FILE_ADD_SUBDIRECTORY = 0x0004;
+    public const uint FILE_DELETE_CHILD = 0x0040;
+    public const uint DELETE = 0x00010000;
+    public const uint WRITE_DAC = 0x00040000;
+    public const uint WRITE_OWNER = 0x00080000;
+    private const uint READ_CONTROL = 0x00020000;
+    private const uint SYNCHRONIZE = 0x00100000;
+    private const uint FILE_LIST_DIRECTORY = 0x0001;
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_READ = 0x1;
+    private const uint FILE_SHARE_WRITE = 0x2;
+    private const uint FILE_SHARE_DELETE = 0x4;
+    private const uint CREATE_NEW = 1;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const uint DACL_SECURITY_INFORMATION = 0x4;
+    private const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+    private const int ERROR_ACCESS_DENIED = 5;
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static unsafe partial nint CreateFile(string path, uint access, uint share, SecurityAttributes* attributes, uint disposition, uint flags, nint template);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetKernelObjectSecurity(nint handle, uint information, nint descriptor);
+
+    /// <summary>Runs <paramref name="use"/> with the security descriptor <paramref name="sddl"/> stands for.</summary>
+    private static T WithDescriptor<T>(string sddl, Func<nint, T> use)
+    {
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out var descriptor, 0))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        try
+        {
+            return use(descriptor);
+        }
+        finally
+        {
+            LocalFree(descriptor);
+        }
+    }
+
+    /// <summary>
+    /// Opens a folder to change its rights. The handle doesn't share deleting, so nobody can rename or delete the folder
+    /// while it is open.
+    /// </summary>
+    /// <exception cref="Win32Exception">The folder can't be opened so.</exception>
+    public static unsafe Microsoft.Win32.SafeHandles.SafeFileHandle OpenFolderToSecure(string path)
+    {
+        var handle = CreateFile(path, WRITE_DAC | READ_CONTROL | FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            (SecurityAttributes*)null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+        if (handle == -1)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(error, $"Could not open {path}: {new Win32Exception(error).Message}");
+        }
+        return new Microsoft.Win32.SafeHandles.SafeFileHandle(handle, ownsHandle: true);
+    }
+
+    /// <summary>
+    /// Creates a new file with the security of <paramref name="sddl"/>, open for writing (granted to its creator whatever
+    /// the rights say) and shared for reading only.
+    /// </summary>
+    /// <exception cref="Win32Exception">The file exists or can't be created.</exception>
+    public static unsafe Microsoft.Win32.SafeHandles.SafeFileHandle CreateNewFile(string path, string sddl) => WithDescriptor(sddl, descriptor =>
+    {
+        var attributes = new SecurityAttributes { Length = sizeof(SecurityAttributes), SecurityDescriptor = descriptor };
+        var handle = CreateFile(path, GENERIC_WRITE, FILE_SHARE_READ, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+        if (handle == -1)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(error, $"Could not create {path}: {new Win32Exception(error).Message}");
+        }
+        return new Microsoft.Win32.SafeHandles.SafeFileHandle(handle, ownsHandle: true);
+    });
+
+    /// <summary>Gives what <paramref name="handle"/> is open on the rights of <paramref name="sddl"/> (nothing inherited).</summary>
+    /// <exception cref="Win32Exception">The rights can't be changed.</exception>
+    public static void SetRights(Microsoft.Win32.SafeHandles.SafeFileHandle handle, string sddl) => WithDescriptor(sddl, descriptor =>
+    {
+        if (!SetKernelObjectSecurity(handle.DangerousGetHandle(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        GC.KeepAlive(handle);
+        return true;
+    });
+
+    /// <summary>
+    /// Whether this process may open <paramref name="path"/> (a file or folder, a link itself rather than what it points
+    /// to) for <paramref name="access"/>. Only a refusal for lack of rights counts as no; anything else (the path is in
+    /// use or missing) counts as yes, to be safe.
+    /// </summary>
+    public static unsafe bool CanOpen(string path, uint access)
+    {
+        var handle = CreateFile(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, (SecurityAttributes*)null, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+        if (handle == -1)
+            return Marshal.GetLastPInvokeError() != ERROR_ACCESS_DENIED;
+        CloseHandle(handle);
+        return true;
     }
 }

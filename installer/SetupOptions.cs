@@ -33,8 +33,8 @@
 //   /LAUNCHAFTER            internal: the wizard asked an elevated copy to install; start Filee Rust's settings after it
 //   /LAUNCHFILE="file"      internal: the unelevated Setup that asked for administrator rights starts Filee Rust as the
 //                           signed-in user from what the elevated one writes into this file
-//   /FIRSTPHASE=<id>        internal: the uninstaller's copy in %TEMP% lets the uninstaller in the install folder
-//                           (process <id>) end before it deletes its file
+//   /FIRSTPHASE=<id>[,<id>] internal: the uninstallers that run for the install folder (process ids). The copy that
+//                           does the work lets them end before it deletes uninstall.exe
 
 namespace Filee.Setup;
 
@@ -87,7 +87,7 @@ public sealed record SetupOptions
     public bool Uninstall { get; init; }
     public string? Sandbox { get; init; }
     public string? LaunchFile { get; init; }
-    public int? FirstPhase { get; init; }
+    public IReadOnlyList<int> FirstPhase { get; init; } = [];
 
     /// <summary>Inno Setup switches that are accepted but change nothing.</summary>
     public IReadOnlyList<string> Ignored { get; init; } = [];
@@ -173,8 +173,8 @@ public sealed record SetupOptions
                 case "SANDBOX" when !string.IsNullOrWhiteSpace(value):
                     options = options with { Sandbox = value };
                     break;
-                case "FIRSTPHASE" when int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id):
-                    options = options with { FirstPhase = id };
+                case "FIRSTPHASE":
+                    options = options with { FirstPhase = ProcessIds(value) };
                     break;
                 case "LAUNCHFILE" when !string.IsNullOrWhiteSpace(value):
                     options = options with { LaunchFile = value };
@@ -190,6 +190,19 @@ public sealed record SetupOptions
             }
         }
         return options with { Ignored = ignored, Unknown = unknown };
+    }
+
+    /// <summary>"12,34" as process ids; none of them when any part isn't a number.</summary>
+    private static List<int> ProcessIds(string? value)
+    {
+        var ids = new List<int>();
+        foreach (var part in (value ?? "").Split(','))
+        {
+            if (!int.TryParse(part, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id))
+                return [];
+            ids.Add(id);
+        }
+        return ids;
     }
 
     /// <summary>Inno Setup takes /DIR="C:\a b" and /DIR=C:\a b alike; quotes left over from a hand-made command line go.</summary>

@@ -1,5 +1,7 @@
 //! Progress / result toasts (spec 03 §1): one layered window at the bottom-right of the primary work area
-//! that stacks a card per job (newest on top). Cards are drawn by `render.rs` and shown with `UpdateLayeredWindow`.
+//! that stacks a card per job, oldest on top, new ones below. Cards that do not fit the screen wait (a line under
+//! the stack says how many) and a finished card spends its few seconds only while it is on screen (upstream v2.8.0).
+//! Cards are drawn by `render.rs` and shown with `UpdateLayeredWindow`.
 //! Everything runs on the UI thread; the window state lives in a thread-local.
 
 use std::cell::RefCell;
@@ -22,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::i18n;
 use super::render::{
     BtnKind, BtnSpec, Canvas, CardLayout, CardModel, Gfx, Icon, Interaction, Progress, Surface, CARD_GAP, CARD_W, EDGE,
-    WINDOW_W,
+    FOOTER_CARD_H, FOOTER_GAP, FOOTER_H, WINDOW_W,
 };
 use crate::model::{JobState, JobStatus, Palette};
 
@@ -33,7 +35,10 @@ const ENTRY_SECS: f32 = 0.35;
 const SLIDE_DIP: f32 = 40.0;
 const KEEP_OK: Duration = Duration::from_secs(5);
 const KEEP_ERRORS: Duration = Duration::from_secs(15);
-const SCREEN_MARGIN_PX: i32 = 12;
+/// How long the copy button says "Copied".
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+/// Between the window and the work area's edge, in DIPs.
+const SCREEN_MARGIN: f32 = 12.0;
 
 /// What the Cancel and Retry buttons call. `core` registers these once; a button is only shown when its
 /// callback is set (the toast cannot cancel or rerun anything itself).
@@ -54,8 +59,86 @@ pub fn set_job_actions(actions: JobActions) {
 
 struct Card {
     job: JobStatus,
+    /// Start of the entry slide: the first time the card was on screen.
     born: Instant,
-    finished: Option<Instant>,
+    seen: bool,
+    /// Dismissal time left once the job has finished; None while it runs. Spent only while the card is on screen.
+    left: Option<Duration>,
+    /// Since when a finished card has been on screen; None while it waits.
+    shown_since: Option<Instant>,
+    /// The details were copied just now.
+    copied: Option<Instant>,
+}
+
+impl Card {
+    fn new(job: &JobStatus, now: Instant) -> Card {
+        let mut card = Card { job: job.clone(), born: now, seen: false, left: None, shown_since: None, copied: None };
+        card.update(job);
+        card
+    }
+
+    /// The job's latest state; the first finished one fixes how long the card stays.
+    fn update(&mut self, job: &JobStatus) {
+        self.job = job.clone();
+        if self.left.is_none() {
+            self.left = keep_for(job);
+        }
+    }
+
+    /// Starts or pauses the dismissal time; calling it again with the same value changes nothing.
+    fn set_visible(&mut self, visible: bool, now: Instant) {
+        if visible {
+            if !self.seen {
+                self.seen = true;
+                self.born = now;
+            }
+            if self.left.is_some() && self.shown_since.is_none() {
+                self.shown_since = Some(now);
+            }
+        } else if let Some(since) = self.shown_since.take() {
+            self.left = self.left.map(|left| left.saturating_sub(now.saturating_duration_since(since)));
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        matches!((self.left, self.shown_since), (Some(left), Some(since)) if now.saturating_duration_since(since) >= left)
+    }
+}
+
+/// Adds the card for `job.id` below the others, or updates the existing one where it is.
+fn upsert(cards: &mut Vec<Card>, job: &JobStatus, now: Instant) {
+    match cards.iter_mut().find(|c| c.job.id == job.id) {
+        Some(card) => card.update(job),
+        None => cards.push(Card::new(job, now)),
+    }
+}
+
+/// How many cards, from the oldest, fit into `available` DIPs; at least one. When some have to wait, the line saying
+/// how many needs its room too.
+fn admit(heights: &[f32], available: f32) -> usize {
+    let fit = |budget: f32| {
+        let (mut used, mut n) = (0.0, 0);
+        for height in heights {
+            let next = used + height + if n > 0 { CARD_GAP } else { 0.0 };
+            if n > 0 && next > budget {
+                break;
+            }
+            used = next;
+            n += 1;
+        }
+        n
+    };
+    let all = fit(available);
+    if all == heights.len() {
+        all
+    } else {
+        fit(available - FOOTER_H)
+    }
+}
+
+/// [`SCREEN_MARGIN`] in pixels.
+fn margin_px(scale: f32) -> i32 {
+    (SCREEN_MARGIN * scale).round() as i32
 }
 
 /// A card as last drawn: where it is, for hit testing.
@@ -73,6 +156,8 @@ struct Toast {
     canvas: Option<Canvas>,
     surface: Option<Surface>,
     placed: Vec<Placed>,
+    /// Top of the "n more" line when cards are waiting.
+    footer: Option<f32>,
     hover: Option<(u64, BtnKind)>,
     pressed: Option<(u64, BtnKind)>,
     tracking: bool,
@@ -127,6 +212,7 @@ pub fn init() {
                     canvas: None,
                     surface: None,
                     placed: Vec::new(),
+                    footer: None,
                     hover: None,
                     pressed: None,
                     tracking: false,
@@ -166,23 +252,13 @@ pub fn set_palette(palette: &Palette) {
     });
 }
 
-/// Adds the card for `job.id` (newest on top) or updates the existing one.
+/// Adds the card for `job.id` (newest at the bottom) or updates the existing one.
 pub fn show(job: &JobStatus) {
     with(|t| {
         if t.dismissed.contains(&job.id) {
             return;
         }
-        let now = Instant::now();
-        let finished = (job.state != JobState::Running).then_some(now);
-        match t.cards.iter_mut().find(|c| c.job.id == job.id) {
-            Some(card) => {
-                if card.finished.is_none() {
-                    card.finished = finished;
-                }
-                card.job = job.clone();
-            }
-            None => t.cards.insert(0, Card { job: job.clone(), born: now, finished }),
-        }
+        upsert(&mut t.cards, job, Instant::now());
         refresh(t);
     });
 }
@@ -235,7 +311,15 @@ fn model_for(job: &JobStatus, phase: f32, cancel: bool, retry: bool) -> CardMode
         }
         buttons.push(button(BtnKind::Folder, "toast.open_folder", Some(Icon::Folder), true));
     }
-    CardModel { id: job.id, title, status, progress, buttons, errors: job.errors.join("\n") }
+    CardModel { id: job.id, title, status, progress, buttons, errors: job.errors.join("\n"), copied: None }
+}
+
+/// What the copy button puts on the clipboard: the title, the status and every failure line in full (upstream's
+/// `JobViewModel.NotificationText`).
+fn notification_text(card: &CardModel) -> String {
+    let errors = card.errors.replace('\n', "\r\n");
+    let parts = [card.title.as_str(), card.status.as_str(), errors.as_str()];
+    parts.into_iter().filter(|p| !p.trim().is_empty()).collect::<Vec<_>>().join("\r\n")
 }
 
 /// How long a finished card stays: 15 s with failures, 5 s otherwise; running cards stay.
@@ -269,10 +353,7 @@ fn primary_work_area() -> (windows::Win32::Foundation::RECT, f32) {
 /// The timer: redraw only for motion or when a finished card is due to go.
 fn tick(t: &mut Toast) {
     let now = Instant::now();
-    let due = t.cards.iter().any(|c| match (c.finished, keep_for(&c.job)) {
-        (Some(done), Some(keep)) => now.duration_since(done) >= keep,
-        _ => false,
-    });
+    let due = t.cards.iter().any(|c| c.expired(now) || c.copied.is_some_and(|at| now.duration_since(at) >= COPIED_FOR));
     if due || t.animating {
         refresh(t);
     }
@@ -280,12 +361,13 @@ fn tick(t: &mut Toast) {
 
 fn refresh(t: &mut Toast) {
     let now = Instant::now();
-    t.cards.retain(|c| match (c.finished, keep_for(&c.job)) {
-        (Some(done), Some(keep)) => now.duration_since(done) < keep,
-        _ => true,
-    });
+    t.cards.retain(|c| !c.expired(now));
+    for card in &mut t.cards {
+        card.copied = card.copied.filter(|at| now.duration_since(*at) < COPIED_FOR);
+    }
     if t.cards.is_empty() {
         t.placed.clear();
+        t.footer = None;
         t.hover = None;
         t.pressed = None;
         unsafe {
@@ -319,11 +401,25 @@ fn draw_and_present(t: &mut Toast, now: Instant) -> windows::core::Result<()> {
     let phase = if reduce { 0.35 } else { (t.epoch.elapsed().as_secs_f32() % 1.4) / 1.4 };
     let (cancel, retry) = (ACTIONS.get().is_some(), ACTIONS.get().is_some());
 
-    let models: Vec<CardModel> = t.cards.iter().map(|c| model_for(&c.job, phase, cancel, retry)).collect();
-    let layouts: Vec<CardLayout> = models.iter().map(|m| gfx.measure(m)).collect();
+    let mut models: Vec<CardModel> = t.cards.iter().map(|c| model_for(&c.job, phase, cancel, retry)).collect();
+    for (model, card) in models.iter_mut().zip(&t.cards) {
+        model.copied = card.copied.map(|_| i18n::t("toast.copied"));
+    }
+    let mut layouts: Vec<CardLayout> = models.iter().map(|m| gfx.measure(m)).collect();
+    // What fits between the work area's edges, less the margins and the window's transparent edges.
+    let available = (work.bottom - work.top) as f32 / scale - 2.0 * (SCREEN_MARGIN + EDGE);
+    let heights: Vec<f32> = layouts.iter().map(|l| l.height).collect();
+    let visible = admit(&heights, available);
+    for (i, card) in t.cards.iter_mut().enumerate() {
+        card.set_visible(i < visible, now);
+    }
+    let waiting = t.cards.len() - visible;
+    models.truncate(visible);
+    layouts.truncate(visible);
     let height_dip = 2.0 * EDGE
         + layouts.iter().map(|l| l.height).sum::<f32>()
-        + CARD_GAP * (layouts.len().saturating_sub(1)) as f32;
+        + CARD_GAP * (layouts.len().saturating_sub(1)) as f32
+        + if waiting > 0 { FOOTER_GAP + FOOTER_CARD_H } else { 0.0 };
 
     let w_px = (WINDOW_W * scale).ceil() as i32;
     let h_px = (height_dip * scale).ceil() as i32;
@@ -357,11 +453,18 @@ fn draw_and_present(t: &mut Toast, now: Instant) -> windows::core::Result<()> {
         t.placed.push(Placed { id: card.job.id, layout: layout.clone(), top: y });
         y += layout.height + CARD_GAP;
     }
+    t.footer = None;
+    if waiting > 0 {
+        let top = y - CARD_GAP + FOOTER_GAP;
+        canvas.footer(gfx, &t.palette, &i18n::format("toast.more", &[&waiting.to_string()]), (EDGE, top));
+        t.footer = Some(top);
+    }
     canvas.end()?;
     animating |= !reduce && models.iter().any(|m| matches!(m.progress, Progress::Indeterminate(_)));
 
     let size = SIZE { cx: w_px, cy: h_px };
-    let origin = POINT { x: work.right - w_px - SCREEN_MARGIN_PX, y: work.bottom - h_px - SCREEN_MARGIN_PX };
+    let margin = margin_px(scale);
+    let origin = POINT { x: work.right - w_px - margin, y: work.bottom - h_px - margin };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     unsafe {
         UpdateLayeredWindow(
@@ -392,6 +495,8 @@ enum Action {
     Retry(u64),
     Open(PathBuf),
     Reveal(PathBuf),
+    /// Job id and the text for the clipboard.
+    Copy(u64, String),
 }
 
 /// The button (and card) under a client-pixel point.
@@ -401,6 +506,12 @@ fn hit(t: &Toast, x: i32, y: i32) -> Option<(u64, Option<BtnKind>)> {
         let button = p.layout.hit(dx, dy - p.top);
         (p.id, button)
     })
+}
+
+/// The "n more" line: nothing to click there, but clicks must not fall through it.
+fn over_footer(t: &Toast, x: i32, y: i32) -> bool {
+    let (dx, dy) = (x as f32 / t.scale - EDGE, y as f32 / t.scale);
+    t.footer.is_some_and(|top| dy >= top && dy < top + FOOTER_CARD_H && dx >= 0.0 && dx < CARD_W)
 }
 
 fn lparam_point(lparam: LPARAM) -> (i32, i32) {
@@ -414,7 +525,7 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             let mut point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut point);
             let mut over_card = true;
-            with(|t| over_card = hit(t, point.x, point.y).is_some());
+            with(|t| over_card = hit(t, point.x, point.y).is_some() || over_footer(t, point.x, point.y));
             return LRESULT(if over_card { HTCLIENT as isize } else { HTTRANSPARENT as isize });
         }
         WM_SETCURSOR => {
@@ -480,6 +591,18 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 Some(Action::Retry(id)) => ACTIONS.get().iter().for_each(|a| (a.retry)(id)),
                 Some(Action::Open(path)) => open_file(&path),
                 Some(Action::Reveal(path)) => reveal_in_explorer(&path),
+                Some(Action::Copy(id, text)) => {
+                    if super::tray::copy_text(&text) {
+                        with(|t| {
+                            if let Some(card) = t.cards.iter_mut().find(|c| c.job.id == id) {
+                                card.copied = Some(Instant::now());
+                                refresh(t);
+                            }
+                        });
+                    } else {
+                        crate::warn!("Could not copy the details (clipboard busy)");
+                    }
+                }
                 None => {}
             }
             return LRESULT(0);
@@ -515,6 +638,7 @@ fn click(t: &mut Toast, id: u64, kind: BtnKind) -> Option<Action> {
             t.hover = None;
             Some(Action::Retry(id))
         }
+        BtnKind::Copy => Some(Action::Copy(id, notification_text(&model_for(&t.cards[index].job, 0.0, false, false)))),
         BtnKind::Open => first_output.map(Action::Open),
         BtnKind::Folder => first_output.map(Action::Reveal),
     }
@@ -645,13 +769,14 @@ mod tests {
             hwnd: HWND(std::ptr::null_mut()),
             palette: Palette::default(),
             cards: vec![
-                Card { job: JobStatus { id: 1, ..job(JobState::Failed) }, born: Instant::now(), finished: None },
-                Card { job: JobStatus { id: 2, outputs: vec![PathBuf::from(r"C:\a.png")], ..job(JobState::Completed) }, born: Instant::now(), finished: None },
+                Card::new(&JobStatus { id: 1, ..job(JobState::Failed) }, Instant::now()),
+                Card::new(&JobStatus { id: 2, outputs: vec![PathBuf::from(r"C:\a.png")], ..job(JobState::Completed) }, Instant::now()),
             ],
             gfx: None,
             canvas: None,
             surface: None,
             placed: vec![],
+            footer: None,
             hover: None,
             pressed: None,
             tracking: false,
@@ -691,11 +816,12 @@ mod tests {
         let mut t = Toast {
             hwnd: HWND(std::ptr::null_mut()),
             palette: Palette::default(),
-            cards: vec![Card { job: job(JobState::Running), born: Instant::now(), finished: None }],
+            cards: vec![Card::new(&job(JobState::Running), Instant::now())],
             gfx: None,
             canvas: None,
             surface: None,
             placed: vec![],
+            footer: None,
             hover: None,
             pressed: None,
             tracking: false,
@@ -707,6 +833,128 @@ mod tests {
         };
         assert!(click(&mut t, 1, BtnKind::Close).is_none());
         assert_eq!(t.dismissed, [1]);
+    }
+
+    // ---- upstream v2.8.0: order, waiting cards, copy ------------------------------------------------------
+
+    #[test]
+    fn a_new_job_goes_below_the_older_ones_and_updates_stay_in_place() {
+        let mut cards = Vec::new();
+        let now = Instant::now();
+        for id in [1, 2, 3] {
+            upsert(&mut cards, &JobStatus { id, ..job(JobState::Running) }, now);
+        }
+        upsert(&mut cards, &JobStatus { id: 1, ..job(JobState::Completed) }, now);
+        assert_eq!(cards.iter().map(|c| c.job.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(cards[0].job.state, JobState::Completed);
+        assert_eq!(cards[0].left, Some(KEEP_OK));
+        assert_eq!(cards[1].left, None);
+    }
+
+    #[test]
+    fn cards_that_do_not_fit_wait_and_leave_room_for_the_waiting_line() {
+        let five = [100.0; 5];
+        assert_eq!(admit(&[], 500.0), 0);
+        assert_eq!(admit(&five, 1000.0), 5);
+        // Three would fit (316), but then the line "2 more" (40) has to go somewhere: two.
+        assert_eq!(admit(&five, 350.0), 2);
+        // Everything fits exactly: no line, so no room is reserved for it.
+        assert_eq!(admit(&[100.0, 100.0], 208.0), 2);
+        // One card is always shown, however tall.
+        assert_eq!(admit(&[900.0, 100.0], 300.0), 1);
+    }
+
+    #[test]
+    fn dismissal_time_runs_only_while_the_card_is_on_screen() {
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        let mut card = Card::new(&job(JobState::Completed), t0);
+        card.set_visible(false, at(0.0));
+        assert!(!card.expired(at(600.0)), "a waiting card spends no time");
+        card.set_visible(true, at(600.0));
+        card.set_visible(true, at(601.0)); // drawn again: the clock does not restart
+        assert!(!card.expired(at(604.9)));
+        assert!(card.expired(at(605.0)));
+        card.set_visible(false, at(602.0)); // 3 s left
+        assert!(!card.expired(at(900.0)));
+        card.set_visible(true, at(900.0));
+        assert!(!card.expired(at(902.9)));
+        assert!(card.expired(at(903.0)));
+
+        let mut running = Card::new(&job(JobState::Running), t0);
+        running.set_visible(true, t0);
+        assert!(!running.expired(at(3600.0)));
+        // It fails on screen: 15 s from the next draw.
+        running.update(&JobStatus { failed: 1, ..job(JobState::Failed) });
+        running.set_visible(true, at(3600.0));
+        assert!(!running.expired(at(3614.9)) && running.expired(at(3615.0)));
+    }
+
+    #[test]
+    fn the_screen_margin_follows_the_scale() {
+        assert_eq!([1.0, 1.25, 1.5, 1.75].map(margin_px), [12, 15, 18, 21]);
+    }
+
+    #[test]
+    fn copy_hands_over_title_status_and_failures_and_keeps_the_card() {
+        init_text();
+        let mut partial = JobStatus { total: 3, failed: 2, ..job(JobState::CompletedWithErrors) };
+        partial.errors = vec!["a.png — x".into(), "b.png — y".into()];
+        let text = notification_text(&model_for(&partial, 0.0, true, true));
+        assert_eq!(text, "photo.png → WebP\r\n3 個中有 2 個失敗\r\na.png — x\r\nb.png — y");
+        // A single running file has no status line.
+        assert_eq!(notification_text(&model_for(&job(JobState::Running), 0.0, true, true)), "photo.png → WebP");
+
+        let mut t = bare_toast(vec![Card::new(&partial, Instant::now())]);
+        assert!(matches!(click(&mut t, 1, BtnKind::Copy), Some(Action::Copy(1, copied)) if copied == text));
+        assert_eq!(t.cards.len(), 1);
+    }
+
+    #[test]
+    fn every_card_has_a_copy_button_beside_close() {
+        init_text();
+        let mut gfx = Gfx::new(&["Segoe UI".to_string()], "zh-TW").unwrap();
+        let mut model = model_for(&job(JobState::Completed), 0.0, true, true);
+        let layout = gfx.measure(&model);
+        let (copy, close) = (layout.copy, layout.close);
+        assert_eq!((copy.w, copy.x + copy.w + 4.0), (close.w, close.x));
+        assert_eq!(layout.hit(copy.x + 10.0, copy.y + 10.0), Some(BtnKind::Copy));
+        assert_eq!(layout.hit(close.x + 10.0, close.y + 10.0), Some(BtnKind::Close));
+        // While it says "已複製" the button is as wide as the words.
+        model.copied = Some(i18n::t("toast.copied"));
+        assert!(gfx.measure(&model).copy.w > 30.0);
+    }
+
+    #[test]
+    fn failure_details_show_up_to_six_lines() {
+        let mut gfx = Gfx::new(&["Segoe UI".to_string()], "en").unwrap();
+        let mut height = |lines: usize| {
+            let j = JobStatus { failed: 1, errors: vec!["x".into(); lines], ..job(JobState::Failed) };
+            gfx.measure(&model_for(&j, 0.0, false, false)).height
+        };
+        assert!(height(6) > height(5) && height(5) > height(4));
+        assert_eq!(height(10), height(6));
+    }
+
+    fn bare_toast(cards: Vec<Card>) -> Toast {
+        Toast {
+            hwnd: HWND(std::ptr::null_mut()),
+            palette: Palette::default(),
+            cards,
+            gfx: None,
+            canvas: None,
+            surface: None,
+            placed: vec![],
+            footer: None,
+            hover: None,
+            pressed: None,
+            tracking: false,
+            animating: false,
+            dismissed: Vec::new(),
+            scale: 1.0,
+            shown: false,
+            epoch: Instant::now(),
+        }
     }
 
     // ---- previews: draw cards into memory and save PNGs (no window, no screen capture) ----------------------
@@ -736,6 +984,10 @@ mod tests {
 
     /// Draws `jobs` as a stack at `scale`, composites onto a page-coloured background and saves a PNG.
     fn preview(name: &str, jobs: &[JobStatus], pal: &Palette, scale: f32, hover: Option<BtnKind>) -> (i32, i32) {
+        preview_waiting(name, jobs, pal, scale, hover, 0)
+    }
+
+    fn preview_waiting(name: &str, jobs: &[JobStatus], pal: &Palette, scale: f32, hover: Option<BtnKind>, waiting: usize) -> (i32, i32) {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -743,7 +995,10 @@ mod tests {
         let mut gfx = Gfx::new(&pal.fonts, &i18n::current()).expect("gfx");
         let models: Vec<CardModel> = jobs.iter().map(|j| model_for(j, 0.4, true, true)).collect();
         let layouts: Vec<CardLayout> = models.iter().map(|m| gfx.measure(m)).collect();
-        let height = 2.0 * EDGE + layouts.iter().map(|l| l.height).sum::<f32>() + CARD_GAP * (layouts.len() - 1) as f32;
+        let mut height = 2.0 * EDGE + layouts.iter().map(|l| l.height).sum::<f32>() + CARD_GAP * (layouts.len() - 1) as f32;
+        if waiting > 0 {
+            height += FOOTER_H;
+        }
         let (w, h) = ((WINDOW_W * scale).ceil() as i32, (height * scale).ceil() as i32);
         let surface = Surface::new(w, h).expect("surface");
         let canvas = Canvas::new(&gfx).expect("canvas");
@@ -753,6 +1008,10 @@ mod tests {
             let ui = Interaction { hover, pressed: None };
             canvas.card(&mut gfx, pal, model, layout, (EDGE, y), scale, 1.0, ui);
             y += layout.height + CARD_GAP;
+        }
+        if waiting > 0 {
+            let line = i18n::format("toast.more", &[&waiting.to_string()]);
+            canvas.footer(&mut gfx, pal, &line, (EDGE, y - CARD_GAP + FOOTER_GAP));
         }
         canvas.end().expect("end");
 
@@ -804,6 +1063,15 @@ mod tests {
         let (w, h) = preview("light-zh-TW.png", &sample_jobs(), &pal, 1.0, None);
         assert_eq!(w, 360);
         assert!(h > 250 && h < 700, "{h}");
+    }
+
+    #[test]
+    fn preview_waiting_line_zh_tw() {
+        init_text();
+        let pal = Palette { fonts: vec!["Microsoft JhengHei UI".into(), "Segoe UI".into()], ..Palette::default() };
+        let (w, h) = preview_waiting("waiting-zh-TW.png", &sample_jobs()[..2], &pal, 1.0, Some(BtnKind::Copy), 3);
+        assert_eq!(w, 360);
+        assert!(h > 180, "{h}");
     }
 
     #[test]

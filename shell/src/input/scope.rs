@@ -19,7 +19,7 @@ use super::gesture::{Kind, Scope, Trigger};
 const FILE_MANAGER_CLASSES: [&str; 4] = ["CabinetWClass", "ExploreWClass", "Progman", "WorkerW"];
 
 /// Other file managers, by process name (case-insensitive).
-const FILE_MANAGER_PROCESSES: [&str; 10] = [
+const FILE_MANAGER_PROCESSES: [&str; 13] = [
     "explorer",
     "Files",
     "dopus",
@@ -30,6 +30,9 @@ const FILE_MANAGER_PROCESSES: [&str; 10] = [
     "Q-Dir",
     "FreeCommander",
     "FPilot",
+    "xplorer2_64", // xplorer²
+    "rustyfiles",
+    "arke",
 ];
 
 const BROWSER_PROCESSES: [&str; 14] = [
@@ -206,6 +209,12 @@ fn facts_at(x: i32, y: i32) -> WindowFacts {
     WindowFacts { class: class_name_of(root), process: process_name_of(root), fm_class: class_name_of(fm_window) }
 }
 
+/// True when the window under (x, y) is Explorer, the desktop or another file manager (upstream `IsFileManagerAt`).
+pub fn is_file_manager_at(x: i32, y: i32) -> bool {
+    let facts = facts_at(x, y);
+    is_file_manager(facts.fm_class.as_deref(), facts.process.as_deref())
+}
+
 /// The foreground window's top-level window, `None` when there is none.
 pub fn foreground_root() -> Option<HWND> {
     unsafe {
@@ -246,7 +255,7 @@ mod tests {
             assert!(is_file_manager(Some(c), None), "{c}");
         }
         assert!(!is_file_manager(Some("cabinetwclass"), None)); // classes compare exactly
-        for p in ["explorer", "EXPLORER", "dopus", "TOTALCMD64", "totalcmd", "XYplorer", "Q-Dir", "FPilot", "Files"] {
+        for p in ["explorer", "EXPLORER", "dopus", "TOTALCMD64", "totalcmd", "XYplorer", "Q-Dir", "FPilot", "Files", "xplorer2_64", "RustyFiles", "arke"] {
             assert!(is_file_manager(None, Some(p)), "{p}");
         }
         assert!(!is_file_manager(Some("Notepad"), Some("notepad")));
@@ -284,6 +293,7 @@ mod tests {
         assert!(allows(Kind::Drag, Scope::FileManager, &w, &OWN, &none()));
         assert!(!allows(Kind::Hold, Scope::FileManager, &w, &OWN, &none()));
         assert!(!allows(Kind::KeyChord, Scope::FileManager, &w, &OWN, &none()));
+        assert!(!allows(Kind::Click, Scope::FileManager, &w, &OWN, &none()));
         // Anywhere is anywhere
         assert!(allows(Kind::KeyChord, Scope::Anywhere, &w, &OWN, &none()));
     }

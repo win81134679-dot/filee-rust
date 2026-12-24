@@ -6,6 +6,7 @@
 //! - `set_watch_flip(on)`: report the flip key / wheel as `InputEvent::Flip` while a drag donut shows files.
 //! - `last_cursor()`: last known cursor position (screen pixels).
 //! - `file_manager_selection()`: the selected files of the foreground Explorer window / desktop (click mode).
+//! - `file_manager_at(x, y)`: is the window there a file manager (the click gesture's second condition).
 //! - `stop()`.
 //! Events go out through `crate::events::post(AppEvent::Input(..))`.
 //!
@@ -47,6 +48,11 @@ pub fn last_cursor() -> (i32, i32) {
 /// there are none. Call on the UI (STA) thread.
 pub fn file_manager_selection() -> Vec<PathBuf> {
     explorer::selection()
+}
+
+/// True when the window under this screen point is a file manager: a click gesture only opens the donut there.
+pub fn file_manager_at(x: i32, y: i32) -> bool {
+    scope::is_file_manager_at(x, y)
 }
 
 /// Removes the hooks and ends the threads.

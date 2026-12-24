@@ -164,7 +164,7 @@ fn on_mouse(message: u32, info: &MSLLHOOKSTRUCT) {
             if let Some(button) = button {
                 CURSOR.store(pack(x, y), Ordering::Relaxed);
                 BUTTONS.fetch_and(!button.bit(), Ordering::Relaxed);
-                send(Raw::Up { x, y });
+                send(Raw::Up { button, x, y });
             }
         }
         WM_MOUSEWHEEL => {

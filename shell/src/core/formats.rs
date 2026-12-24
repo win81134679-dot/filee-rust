@@ -1,7 +1,7 @@
 //! What upstream can convert: the format table (`filee-cli formats`) and, per source format, which targets work now
-//! and which only with optional engines (`filee-cli formats <id>`). Spec 01 §5.4.
+//! and which only with optional engines (`filee-cli formats <id> --json`). Spec 01 §5.4, spec 02 §3.
 //!
-//! The format list ships with Filee Rust (`formats_default.txt`, the output of v2.2.0) so file types are known from
+//! The format list ships with Filee Rust (`formats_default.txt`, the output of v2.8.0) so file types are known from
 //! the first drag. The per-source target sets are built in a background thread (one CLI call per source format,
 //! below-normal priority), cached in `%LOCALAPPDATA%\FileeLite\formats-<version>.json`, and until a source format's
 //! entry exists every route is treated as possible.
@@ -139,13 +139,25 @@ pub struct Targets {
     pub later: HashSet<String>,
 }
 
-/// Parses `filee-cli formats <id>`:
+/// Parses the reply of `filee-cli formats <id> --json`: `targets` work now, `withEngines` once an optional engine is
+/// installed. None when the reply is not that document (an error, or the text of an older CLI).
+pub fn parse_targets_json(text: &str) -> Option<Targets> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let set = |a: &[Value]| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<HashSet<String>>();
+    Some(Targets {
+        now: set(v.get("targets")?.as_array()?),
+        later: v.get("withEngines").and_then(Value::as_array).map(|a| set(a)).unwrap_or_default(),
+    })
+}
+
+/// The short text form, only for the fixtures of the tests here and in `profiles.rs`:
 /// ```text
 /// PNG (png, png_large) converts to:
 ///   jpg, webp, …
 /// With optional engines (install them in Filee, Settings → Engines):
 ///   idA, idB
 /// ```
+#[cfg(test)]
 pub fn parse_targets(text: &str) -> Targets {
     #[derive(PartialEq)]
     enum Part {
@@ -396,7 +408,7 @@ fn build() {
         if routes.per_source.contains_key(&id) {
             continue;
         }
-        record_targets(&mut routes, &mut failed, id, run_cli(&["formats", &id_for_cli]));
+        record_targets(&mut routes, &mut failed, id, run_cli(&["formats", &id_for_cli, "--json"]));
         done_count += 1;
         if done_count % 20 == 0 {
             publish(&list_text, &routes);
@@ -418,10 +430,10 @@ fn build() {
 /// Stores the outcome of one `filee-cli formats <id>` run. A failed run (`None`) is remembered in `failed` but not
 /// stored: an empty entry would be cached as the complete answer and dim every slice for that format.
 fn record_targets(routes: &mut Routes, failed: &mut std::collections::HashSet<String>, id: String, output: Option<String>) {
-    match output {
-        Some(text) => {
+    match output.and_then(|text| parse_targets_json(&text)) {
+        Some(targets) => {
             failed.remove(&id);
-            routes.per_source.insert(id, parse_targets(&text));
+            routes.per_source.insert(id, targets);
         }
         None => {
             failed.insert(id);
@@ -448,6 +460,37 @@ mod tests {
 
     const PNG_OUTPUT: &str = "PNG (png, png_large) converts to:\n  jpg, webp, tiff, bmp, gif, ico, avif, heic, jxl, jp2, psd, pdf, docx, mp4, dwg, dxf\nWith optional engines (install them in Filee, Settings \u{2192} Engines):\n  epub, mobi\n";
 
+    /// Shape of `filee-cli formats png --json` (2.8.0), shortened.
+    const PNG_JSON: &str = r#"{
+  "id": "png", "name": "PNG", "category": "image", "extensions": ["png", "png_large"], "writable": true,
+  "targets": ["jpg", "webp", "pdf"],
+  "withEngines": ["epub", "mobi"],
+  "needsEngines": { "epub": ["calibre", "pandoc"], "mobi": ["calibre"] }
+}"#;
+
+    #[test]
+    fn parses_the_json_targets_of_one_source() {
+        let t = parse_targets_json(PNG_JSON).unwrap();
+        assert_eq!(t.now.len(), 3);
+        assert!(t.now.contains("jpg") && !t.now.contains("epub"));
+        assert_eq!(t.later.len(), 2);
+        assert!(t.later.contains("epub") && t.later.contains("mobi"));
+        // A source nothing can be done with is still an answer.
+        assert_eq!(parse_targets_json(r#"{"id":"x","targets":[],"withEngines":[]}"#), Some(Targets::default()));
+        // Not an answer: an error document, or the text of an older CLI.
+        assert!(parse_targets_json(r#"{"error":"unknown format 'x'.","errorKey":"cli.unknown_format"}"#).is_none());
+        assert!(parse_targets_json("PNG (png) converts to:\n  jpg\n").is_none());
+    }
+
+    #[test]
+    fn a_reply_without_targets_counts_as_a_failure() {
+        let mut routes = Routes::default();
+        let mut failed = std::collections::HashSet::new();
+        record_targets(&mut routes, &mut failed, "png".into(), Some("{\"error\":\"boom\"}".into()));
+        assert!(!routes.per_source.contains_key("png"));
+        assert!(failed.contains("png"));
+    }
+
     #[test]
     fn a_failed_targets_query_is_not_cached_as_empty() {
         let mut routes = Routes::default();
@@ -456,8 +499,8 @@ mod tests {
         assert!(!routes.per_source.contains_key("png"), "a failure leaves the format unknown");
         assert!(failed.contains("png"));
         // a later success replaces the failure
-        record_targets(&mut routes, &mut failed, "png".into(), Some(PNG_OUTPUT.to_string()));
-        assert_eq!(routes.per_source["png"], parse_targets(PNG_OUTPUT));
+        record_targets(&mut routes, &mut failed, "png".into(), Some(PNG_JSON.to_string()));
+        assert_eq!(routes.per_source["png"], parse_targets_json(PNG_JSON).unwrap());
         assert!(failed.is_empty());
     }
 
@@ -525,7 +568,7 @@ mod tests {
 
     #[test]
     fn extracting_to_a_folder_follows_the_archive_routes() {
-        // `filee-cli formats zip` (2.2.0) leaves "folder" out; the donut's "Extract" must still be usable.
+        // The routes into the archive formats stand in for "folder" (2.2.0 left it out of the CLI's list).
         let table = FormatTable::embedded();
         let mut routes = Routes::default();
         assert_eq!(routes.route(table, "zip", "folder"), Route::Unknown);

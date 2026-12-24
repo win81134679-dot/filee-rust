@@ -33,9 +33,11 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static ICON: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static ADDED: AtomicBool = AtomicBool::new(false);
+/// `showMenuBarIcon: false`: no icon (and so no menu and no notifications).
+static HIDDEN: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-/// Adds the icon. `hwnd` receives `WM_TRAY` and the menu's `WM_COMMAND`.
+/// Adds the icon unless `showMenuBarIcon` is off. `hwnd` receives `WM_TRAY` and the menu's `WM_COMMAND`.
 pub fn create(hwnd: HWND) {
     MAIN.store(hwnd.0 as isize, Ordering::SeqCst);
     unsafe {
@@ -47,7 +49,41 @@ pub fn create(hwnd: HWND) {
             None => crate::warn!("Tray icon could not be built from filee.ico"),
         }
     }
+    HIDDEN.store(!shows_icon(&crate::core::store::settings()), Ordering::SeqCst);
     add_icon();
+}
+
+/// Upstream's `showMenuBarIcon` (Settings → General), which since v2.8.0 is obeyed on Windows too: only an explicit
+/// `false` hides the icon.
+pub fn shows_icon(settings: &Value) -> bool {
+    settings.get("showMenuBarIcon").and_then(Value::as_bool) != Some(false)
+}
+
+/// What the shell has to be told so that the icon is there exactly when `visible`.
+fn icon_change(visible: bool, added: bool) -> Option<NOTIFY_ICON_MESSAGE> {
+    match (visible, added) {
+        (true, false) => Some(NIM_ADD),
+        (false, true) => Some(NIM_DELETE),
+        _ => None,
+    }
+}
+
+/// Shows or removes the icon when the setting changes. A hidden Filee Rust is reached again by starting it once more
+/// (the Start menu shortcut opens the settings).
+pub fn set_visible(visible: bool) {
+    HIDDEN.store(!visible, Ordering::SeqCst);
+    // Before `create` there is no window to add the icon to.
+    if MAIN.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    match icon_change(visible, ADDED.load(Ordering::SeqCst)) {
+        Some(NIM_ADD) => add_icon(),
+        Some(message) => {
+            ADDED.store(false, Ordering::SeqCst);
+            notify(message);
+        }
+        None => {}
+    }
 }
 
 /// Updates the paused state (tooltip; the menu text is built when it opens).
@@ -162,7 +198,7 @@ unsafe fn append(menu: HMENU, id: usize, text: &str) {
 }
 
 fn add_icon() {
-    if notify(NIM_ADD) {
+    if !HIDDEN.load(Ordering::SeqCst) && notify(NIM_ADD) {
         ADDED.store(true, Ordering::SeqCst);
     }
 }
@@ -212,7 +248,7 @@ pub fn balloon(title: &str, text: &str) {
 }
 
 /// Puts `text` on the clipboard (CF_UNICODETEXT).
-fn copy_text(text: &str) -> bool {
+pub(super) fn copy_text(text: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -356,6 +392,20 @@ mod tests {
         assert_eq!(gesture_text(&json!({ "triggers": [{ "kind": "Drag", "modifiers": "Ctrl" }] })), "Ctrl");
         assert_eq!(gesture_text(&json!({ "triggers": [{ "kind": "Drag", "modifiers": "None" }] })), "—");
         assert_eq!(gesture_text(&Value::Null), "—");
+    }
+
+    #[test]
+    fn show_menu_bar_icon_false_hides_the_tray_icon() {
+        assert!(shows_icon(&json!({})));
+        assert!(shows_icon(&Value::Null));
+        assert!(shows_icon(&json!({ "showMenuBarIcon": true })));
+        assert!(shows_icon(&json!({ "showMenuBarIcon": "no" })));
+        assert!(!shows_icon(&json!({ "showMenuBarIcon": false })));
+        // What to tell the shell: add when wanted and missing, delete when unwanted and there, else nothing.
+        assert_eq!(icon_change(true, false), Some(NIM_ADD));
+        assert_eq!(icon_change(false, true), Some(NIM_DELETE));
+        assert_eq!(icon_change(true, true), None);
+        assert_eq!(icon_change(false, false), None);
     }
 
     #[test]

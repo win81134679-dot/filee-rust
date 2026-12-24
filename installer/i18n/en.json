@@ -13,10 +13,10 @@
   "installer.engines.group": "Download conversion engines (Filee's own downloader, checked, no admin rights). Images, data, 2D CAD (DXF/DWG) and PDF are built in; Microsoft Office converts Office documents first when it is installed and works:",
   "installer.engine.libreoffice": "LibreOffice (open-source office suite: Office documents when Microsoft Office can't, old and OpenDocument files; ~422 MB)",
   "installer.engine.tesseract": "Tesseract (OCR: scans to searchable PDF; ~50 MB)",
-  "installer.engine.pandoc": "Pandoc (Markdown engine: Markdown to and from Word, HTML, EPUB, LaTeX; ~42 MB)",
+  "installer.engine.pandoc": "Pandoc (Markdown engine: Markdown to and from Word, HTML, EPUB, LaTeX; ~43 MB)",
   "installer.engine.ghostscript": "Ghostscript (EPS, PS, old AI vector files; ~19 MB)",
-  "installer.engine.ffmpeg": "FFmpeg (video and audio; ~99 MB)",
-  "installer.engine.calibre": "calibre (e-books: EPUB, Kindle; ~226 MB)",
+  "installer.engine.ffmpeg": "FFmpeg (video and audio; ~104 MB)",
+  "installer.engine.calibre": "calibre (e-books: EPUB, Kindle; ~296 MB)",
   "installer.original_filee": "The original Filee is installed too. Running both makes two donuts appear for every Ctrl-drag.\n\nUninstall the original Filee in Settings > Apps afterwards (settings and presets stay; Filee Rust uses the same ones). Setup asks the original Filee to exit now.",
   "installer.progress.install": "Installing Filee Rust",
   "installer.progress.update": "Updating Filee Rust",
@@ -43,5 +43,8 @@
   "installer.uninstall.done_title": "Filee Rust was removed",
   "installer.uninstall.done": "Filee Rust is no longer on this computer.",
   "installer.uninstall.settings_kept": "Your settings stay, for when you install Filee Rust again.",
-  "installer.uninstall.not_installed": "Filee Rust is not installed in {0}."
+  "installer.uninstall.not_installed": "Filee Rust is not installed in {0}.",
+  "installer.uninstall.run_without_admin": "Filee Rust in {0} is installed for one user only, so it is not removed with administrator rights. Uninstall it from Settings > Apps, without \"Run as administrator\".",
+  "installer.uninstall.still_running": "Filee Rust is still running and could not be closed, so its files were left in place. Quit Filee Rust from its tray icon, in every account that is signed in, and uninstall it again.",
+  "installer.uninstall.files_left": "Some files in {0} could not be removed, so Filee Rust stays in the list of installed apps. Security software may be blocking them. Restart the computer and uninstall Filee Rust again."
 }

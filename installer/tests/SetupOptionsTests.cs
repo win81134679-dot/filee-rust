@@ -90,7 +90,7 @@ public class SetupOptionsTests
         Assert.True(o.LaunchAfter);
         Assert.Equal(@"C:\t\x.launch", o.LaunchFile);
         Assert.True(o.NoLaunch);
-        Assert.Equal(12, o.FirstPhase);
+        Assert.Equal([12], o.FirstPhase);
         Assert.True(o.Uninstall);
         Assert.Equal(@"C:\sb", o.Sandbox);
     }

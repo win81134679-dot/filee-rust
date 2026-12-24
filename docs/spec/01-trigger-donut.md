@@ -38,15 +38,18 @@
 |---|---|---|
 | `Id` | string，`Guid.N` 前 8 碼 | |
 | `Enabled` | bool，true | 關閉的手勢不進偵測器（`GestureDetector.cs:52`） |
-| `Kind` | `Drag`（預設）／`Hold`／`KeyChord` | |
+| `Kind` | `Drag`（預設）／`Hold`／`KeyChord`／`Click`（v2.8.0） | 外殼：缺欄位＝Drag；**不認得的值＝停用該手勢**（絕不當成 Drag） |
 | `Modifiers` | flags：`Ctrl=1 Alt=2 Shift=4 Meta=8`；預設 `Ctrl`；左右鍵視為相同 | Meta = Windows 鍵 |
 | `Button` | `None/Left/Right/Middle/X1/X2`；預設 `Left`；KeyChord 存檔時強制 `None`（`App/ViewModels/Pages/TriggersPageViewModel.cs:104`） | |
 | `Key` | string?，SharpHook KeyCode 名稱去掉 `Vc`（`"Space"`、`"F2"`、`"Q"`） | **只有 KeyChord 使用**；Drag／Hold 即使有填也被偵測器忽略（`GestureDetector.cs` 全檔只在 `KeyDown` 讀 `Key`，註解「optional otherwise」與實作不符） |
 | `DragThreshold` | int，0 = 系統預設；UI 夾在 0–200（`TriggersPageViewModel.cs:106`） | UI 只對 Drag 開放設定 |
 | `HoldMilliseconds` | int，預設 450；UI 夾在 150–3000（`:107`） | 只對 Hold 有意義 |
 | `Scope` | `FileManager`（預設）／`Anywhere` | |
+| `AllowLateModifier`（v2.8.0） | bool，true | 只對 Drag：false 時修飾鍵必須在按下滑鼠鍵當下就按著（不走「晚到修飾鍵」） |
+| `Face`（v2.8.0） | `Front`（預設）／`Back` | 手勢開在哪一面；背面沒有可用切片就開正面。Click 手勢不看它（`App.axaml.cs:183`） |
+| `Clipboard`、`OpensClean`（v2.8.0） | bool，false | 只對 Hold／KeyChord 有作用：轉剪貼簿／開「Clean」。**外殼做不到，任一為 true 就停用該手勢**（退回讀檔案總管選取會轉錯檔案） |
 
-預設手勢（Windows）：`Drag + Ctrl + Left`；`KeyChord + Ctrl+Alt + Space`（Button=None）〔`TriggerGesture.cs:78-87`〕。
+預設手勢（Windows）：`Drag + Ctrl + Left`；`KeyChord + Ctrl+Alt + Space`（Button=None）；v2.8.0 再加 `Click + Ctrl+Alt + Left`，`Scope=Anywhere`〔`TriggerGesture.cs:117-129`〕。升級者的設定不會自動多出 Click（migration 只在清單為空時補預設）。
 「新增手勢」UI 的預設值是 `Alt + Left`，Kind=Drag（`TriggersPageViewModel.cs:334-340`）。
 
 AppSettings 相關欄位〔`Core/Settings/AppSettings.cs`〕：`Paused`（:182）、`Donut`（:186）、`Triggers`（:188，預設 `TriggerGesture.Defaults()`）、`ExcludedProcesses`（:191，不含 `.exe` 的程序名清單）。
@@ -95,6 +98,15 @@ AppSettings 相關欄位〔`Core/Settings/AppSettings.cs`〕：`Paused`（:182�
 - 取消：移動超過門檻（3. 的 `armed.Hold=null`）；`MouseDown`／`MouseUp` 任一次（`_armed` 被清，token 就對不上）；Paused 不會取消已排程的計時器，但 `HoldElapsed` 不檢查 Paused，由 App 端攔（見 §3.1）。
 - Drag 與 Hold 可共用同按鍵與修飾鍵（#450）：同時 arm，移動超門檻→Drag，靜止滿時間→Hold（`GestureDetector.cs:7`、:70）。
 
+#### Click（v2.8.0：修飾鍵 + 按一下放開，`GestureDetector.cs`）
+
+- `MouseDown` 時與 Drag／Hold 一起 arm（`FirstInScope(Click, …)`）。
+- 移動超過 `max(24, t×4)`（`t` 同上的門檻，逐軸、嚴格大於）→ 取消 click。同一次按壓的 Drag 先超過自己的門檻（通常 4 px）就整個解除 arm，click 也沒了；Hold 計時到也一樣。
+- `MouseUp` 且放開的是**同一個滑鼠鍵** → `ClickTriggered`，位置＝按下點。
+- App 端（`App.axaml.cs:172-196`）：游標下是檔案管理員且有選取 → donut（click mode，不看 `Face`）；否則開 Filee Connect。**外殼只做前者，沒有選取或不在檔案管理員上就什麼都不做。**
+
+v2.8.0 另外：晚到修飾鍵只挑 `AllowLateModifier=true` 的 Drag；上游加了 `_pressed`（放開後的移動不再認，macOS 的事件 mask 問題，外殼自己追蹤按鍵狀態、不需要）。
+
 #### KeyChord（修飾鍵 + Key）
 
 - `KeyDown(key, modifiers)`（:184-202）：Paused 則 return；位置＝`_lastX/_lastY`（最後一次滑鼠事件，**若從未有過滑鼠事件為 (0,0)**）；找 `Kind==KeyChord && Key 與 key 不分大小寫相等 && Modifiers 完全相等 && ScopeFilter` 的第一個，觸發 `KeyChordTriggered(g, x, y)`。
@@ -116,7 +128,7 @@ Windows 的實作細節（`Win/WindowsPlatformServices.cs`）：
 
 - **滑鼠手勢（Drag／Hold）的「游標下視窗」**：`RootWindowAt(x,y)` = `WindowFromPoint(POINT{x,y})` → `GetAncestor(hwnd, GA_ROOT)`（:406-410）。
 - **桌面圖示層**：`IsFileManagerAt` 先過 `DesktopOrSelf(root)`（:55-63, 99-105）：取 `GetAncestor(root, GA_ROOTOWNER)`，若 owner 是另一個視窗且其類別為 `Progman` 或 `WorkerW`，就把該視窗當桌面（給「用自繪圖示取代 Explorer 桌面」的程式用）。判斷用 `StandsForDesktop`（:95-96）。注意：**程序名（ProcessNameAt）仍是該圖示層自己的**，所以那層程序可被 `excludedProcesses` 排除。
-- **是否為檔案總管**（`IsFileManager(windowClass, processName)`，:66-68）：視窗類別屬於 `{CabinetWClass, ExploreWClass, Progman, WorkerW}`（:20-26，`Ordinal` 比對）**或** 程序名屬於 `{explorer, Files, dopus, TOTALCMD64, TOTALCMD, XYplorer, OneCommander, Q-Dir, FreeCommander, FPilot}`（:32-44，不分大小寫）。
+- **是否為檔案總管**（`IsFileManager(windowClass, processName)`，:66-68）：視窗類別屬於 `{CabinetWClass, ExploreWClass, Progman, WorkerW}`（:20-26，`Ordinal` 比對）**或** 程序名屬於 `{explorer, Files, dopus, TOTALCMD64, TOTALCMD, XYplorer, OneCommander, Q-Dir, FreeCommander, FPilot}`（:32-44，不分大小寫）；v2.8.0 再加 `xplorer2_64, rustyfiles, arke`（:45-47）。
 - **取程序名**：`GetWindowThreadProcessId(hwnd)` → `Process.GetProcessById(pid).ProcessName`（不含 `.exe`）（:412-430）。失敗回 null。
 - **前景視窗**（KeyChord 用）：`GetForegroundWindow()` → `GetAncestor(…, GA_ROOT)`，空則用原 hwnd（:236-243）；`ForegroundWindowInfo(ProcessName, IsFileManager)`（:76-83）。
 - **瀏覽器程序名**（`WebBrowsers.IsBrowser`，去掉結尾 `.exe` 後不分大小寫比對；`Core/Web/WebBrowsers.cs:10-27`）：Windows 部分為 `chrome, msedge, firefox, brave, opera, vivaldi, whale, arc, zen, librewolf, waterfox, floorp, chromium, yandex`。（Linux／macOS 名稱略。）
@@ -310,6 +322,7 @@ placeholder：`%TEMP%\Filee\web\<drop>\drop\<n>\<檔名>`，讓 donut 能不連�
 | 值 | 預設／範圍 | 出處 |
 |---|---|---|
 | `Donut.OuterRadius` | 150；套用時夾 [100, 240]（邏輯像素） | `Core/Settings/AppSettings.cs:63`、`RadialViewModel.cs:303` |
+| `Donut.ShowCaptions`（v2.8.0） | true；false 時不畫 slice 名稱下的小字（含「群組 · n 個項目」）。例外照畫：說明動作的字（複製／移動到資料夾）、以及同一面有另一個同名 slice | `RadialViewModel.ApplyAppearance`、`DonutMenu.ShowCaptions` |
 | `Donut.HoleRatio` | 0.42（設定頁 0.2–0.7）；控制項再夾 [0.2, 0.75] | `AppSettings.cs:66`、`DM:210` |
 | `InnerRadius` | `OuterRadius * clamp(HoleRatio, 0.2, 0.75)` | `DM:210` |
 | `Donut.Opacity`（slice 背景不透明度） | 0.96；夾 [0.1, 1] | `AppSettings.cs:69-73`、`RadialViewModel.cs:305` |
@@ -397,6 +410,7 @@ Slice 角度：從 12 點鐘順時針，slice i 的**中心角** `mid = i * span
 
 - 每個 `ToolbarProfile` 有 `PresetIds`（正面）與 `BackPresetIds`（背面）；兩面各自走相同的 `PresetAvailability` 檢查（§5.2）。背面在正面畫出之後才用 `Dispatcher` Background 優先權檢查（`RadialViewModel.cs:166-176`），避免延遲首次顯示。
 - 能不能翻（`CanFlip`）：另一面**至少有一個啟用的 slice**（`Face.IsUsable`，`:84`）；背面為空、全停用 → 不翻（Tab 沒有作用）。提示 `FlipHint`：`CanFlip && (有翻面鍵 || FlipWithWheel)` 才有，格式 `donut.flip_to_back`／`donut.flip_to_front`，`{0}` 為鍵的顯示名（`KeyNames.Display`，沒鍵則空字串 Trim）；沒有鍵但滾輪可翻→`FlipHintWheel=true`（顯示小滑鼠）（`:201-218`）。
+- **v2.8.0**：從背面翻回正面永遠可以（正面有 slice 就算，全停用也一樣），背面→正面不再要求「至少一個啟用」。手勢指定背面（`Face=Back`）時，載入後背面有啟用的 slice 就直接顯示背面，否則正面（`RadialViewModel.Load`）。
 - 翻面鍵：`DonutSettings.FlipKey`（預設 `"Tab"`；空字串＝無）。實際生效鍵 `EffectiveFlipKey(triggers)`（`AppSettings.cs:109-117`）：先清掉前後空白；若是保留鍵（`Escape, Enter, Space, Left, Right, Up, Down, Backspace`，`:91-95`）或與任一 KeyChord 手勢的鍵相同（因為拖曳時修飾鍵還按著，那個快捷鍵會被一起觸發）→ 退回 `Tab`；`Tab` 也不行就是無鍵。
 - 滾輪：`FlipWithWheel`（預設 true）。**同一次轉動（相鄰事件間隔 < `WheelQuietMs = 300` ms）只翻一次**（`Flip.cs:46, 97-102`）。Click mode：滾輪事件由 donut 控制項收（`Delta.Y != 0`，吃掉事件，`:105-112`）。
 - **拖曳模式沒有鍵盤焦點**，所以 `TriggerService.WatchFlipKey` 開啟時由 hook 回報：`FlipKeyPressed`（keydown，**過濾自動重複**：記 `_flipKeyDown`，只在 up→down 時觸發，`TriggerService.cs:94-107`）與 `FlipWheelTurned`（垂直滾輪、`Rotation != 0`，**每個 notch 都回報**，由 donut 的 `FlipFromWheel(TickCount64)` 去抖，`:110-114`）。hook **不攔截**按鍵或滾輪（Explorer 在拖曳中本來就忽略 Tab；滾輪會同時被 Explorer／下層視窗收到）。`RC:557-566`：`WatchFlipKey = _visible && !_dropped && !IsClickMode && HasFiles`。
@@ -551,6 +565,32 @@ With optional engines (install them in Filee, Settings → Engines):
 
 ---
 
+### 5.5 v2.8.0 的差異（外殼已跟，`core/profiles.rs`）
+
+上面 §5.1–5.3 描述的是 v2.2.0；以下是 v2.8.0 在 donut 上看得到、外殼已實作的部分。
+
+**Profile 與名稱**
+- 拖入的**全是資料夾**時用 id 為 `folders` 的 profile（使用者刪掉了就照一般規則）；資料夾以假格式 `folder` 計。
+- `Preset.shortName`（非空白）優先於 `name` 與內建名稱；群組 slice 的標籤也走 `DonutName`。中心提示仍用全名（`DisplayName`）。
+
+**Availability**（依此順序，`PresetAvailability.Evaluate`）
+1. `kind: CopyToFolder`：任何檔案與資料夾都可用；小字是「複製到資料夾」／「移動到資料夾」（`output.moveInsteadOfCopy`）。
+2. 有資料夾時：接受資料夾的 preset（CopyToFolder，或目標 `iso zip 7z tar tgz tbz2 txz`）可用；其他只看旁邊的檔案，全是資料夾就 `error.no_route`。
+3. 新工具（`tool`）：`annotate`、`background`、`upscale`、`shift-dates` 要圖片；`clean` 要圖片或 PDF；`metadata` 要圖片、PDF、影片或聲音。
+4. 剪輯（`clip`）除了影片也收聲音（`Category=Audio` 且不是 `mid`／`musicxml`），不含 `ifo`。
+5. `image.cleanScan` 不是 `Off` 也算「編輯圖片」。
+6. 目標 `*audio`（`SameAsAudio`）：只收影片，路徑以 `→mka` 判斷；小字 `presets.same_as_audio`。
+7. 字幕辨識（`media.caption`、目標 `srt`／`txt`）：有影片或聲音就可用（`formats mp3` 不會列 srt）；只有光碟（`iso`／`ifo`）→ `error.unsupported_source`。
+
+**CLI 還是 hosted**（`action_of`；選到 slice 後走哪條路）。以下任一成立就交給 `Filee.exe --hosted --run=<id>`，它走上游同一套分派（沒東西可問就直接轉），所以寧可多送：
+- 工具／CopyToFolder（CLI 拒收）。
+- 合併：PDF 合併、合併影音／投影片、合併圖片或 `rasterBands=Stack` 且超過 1 檔。
+- `output.askEveryTime`、`output.trashOriginalAfterConvert`（CLI 會強制關掉，`Cli.cs:368`）。
+- `askCompression`；`pdf.askPageRange` 且有 PDF；`media.askRingtonePart`、目標 m4r 且有聲音；`archive.askIsoVolumeLabel` 且目標 iso；`image.adjustEachRaw` 且有 RAW、目標是圖片；`pdf.cleanUp` 且有 PDF（簽章要先問）。
+- DVD 標題：有 `iso`／`ifo`，目標是影片、聲音或字幕（字幕辨識除外），沒有 `media.dvd`、不是合併或序列幀。
+
+**沒跟的**：群組扇形寬度與大小設定、切片圖示與新版文字排版、`turnedOffFields` 隱藏切片、進度環新功能、剪貼簿／Clean 快捷鍵、Filee Connect。
+
 ## 6. 與 §1–§5 對應的上游檔案清單（已讀）
 
 見回報檔案清單。未找到／未讀者：
@@ -587,7 +627,7 @@ With optional engines (install them in Filee, Settings → Engines):
 2. 檔案進 DragEnter → donut 才「綻放」出現（開啟動畫 0.42 s、每片延遲 0.028 s）；沒有檔案（文字、框選）永遠不出現；按鍵放開且無檔案 → 立刻關；10 秒保險。
 3. 只有「啟用的非群組 slice」與「啟用的子 slice」會回 `DROPEFFECT_COPY`；其他回 `NONE`；永不回 Move。
 4. Tab（或自訂鍵）／滾輪翻面（總長 0.2 s；滾輪相鄰 300 ms 內算同一次）；拖曳中由全域 hook 監聽、不吞事件、鍵不重複。
-5. Ctrl+Alt+Space → 讀前景 Explorer（含分頁、桌面）選取（只收檔案）→ click mode donut 在最後游標處；Esc／失焦關閉；方向鍵、Enter／Space、Backspace、無數字鍵。
+5. Ctrl+Alt+Space → 讀前景 Explorer（含分頁、桌面）選取（只收檔案）→ click mode donut 在最後游標處（v2.8.0：Ctrl+Alt+左鍵單擊檔案管理員也一樣）；Esc／失焦關閉；方向鍵、Enter／Space、Backspace、無數字鍵。
 6. Hold（預設未啟用，需設定）：按住滿 `HoldMilliseconds` 且移動 ≤ 門檻 → 讀選取並顯示 click mode donut 在按下位置。
 7. scope：Drag/Hold 看游標下頂層視窗；KeyChord 看前景視窗；FileManager 範圍＝Explorer 類別／桌面類別／已知第三方檔案管理員程序名；Drag 另允許瀏覽器；排除程序與 Filee 自己永遠不觸發；`Paused` 全停。
 8. 幾何：`R=150`、`hole=0.42`、間隙 3、圓角 8、pop-out 7、群組子環 `R+13 .. R+59`、子項 ≤ 6。

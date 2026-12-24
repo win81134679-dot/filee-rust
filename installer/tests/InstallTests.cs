@@ -9,8 +9,16 @@ namespace FileeRust.Setup.Tests;
 /// <summary>Records what Setup asks Windows to do; nothing is run or started.</summary>
 internal sealed class FakeSystem : ISetupSystem
 {
+    /// <summary>Every program run, with Setup's rights or as the signed-in user.</summary>
     public List<(string Exe, string Arguments)> Ran { get; } = [];
+    public List<(string Exe, string Arguments)> RanAsUser { get; } = [];
     public List<(string Path, string Target, string Arguments, string? Icon)> Shortcuts { get; } = [];
+    public List<RunningProgram> Running { get; } = [];
+    public List<int> Killed { get; } = [];
+    public List<string> AtRestart { get; } = [];
+
+    /// <summary>Programs stay in <see cref="Running"/> when killed (not ours to end).</summary>
+    public bool CantBeEnded { get; set; }
 
     public void CreateShortcut(string path, string target, string workingFolder, string description, string arguments = "", string? icon = null)
     {
@@ -25,15 +33,23 @@ internal sealed class FakeSystem : ISetupSystem
         return 0;
     }
 
-    public IReadOnlyList<RunningProgram> ProgramsIn(string folder) => [];
+    public int RunAsSignedInUser(string executable, string arguments, TimeSpan timeout)
+    {
+        RanAsUser.Add((executable, arguments));
+        return RunAndWait(executable, arguments, timeout);
+    }
+
+    public IReadOnlyList<RunningProgram> ProgramsIn(string folder) =>
+        Running.Where(p => p.Path.StartsWith(folder, StringComparison.OrdinalIgnoreCase)).ToList();
 
     public void Kill(int processId)
     {
+        Killed.Add(processId);
+        if (!CantBeEnded)
+            Running.RemoveAll(p => p.Id == processId);
     }
 
-    public void DeleteAtRestart(string path)
-    {
-    }
+    public void DeleteAtRestart(string path) => AtRestart.Add(path);
 }
 
 /// <summary>A scratch machine: sandbox folders, an in-memory registry, a payload built from fake product files.</summary>

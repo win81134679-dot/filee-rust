@@ -1,6 +1,6 @@
 Image:
   png        PNG  .png .png_large
-  jpg        JPG  .jpg .jpeg .jpe .jfif .jpg_large
+  jpg        JPG  .jpg .jpeg .jpe .jfif .jif .insp .jpg_large
   webp       WEBP  .webp
   tiff       TIFF  .tiff .tif
   bmp        BMP  .bmp .dib
@@ -21,6 +21,7 @@ Image:
   dds        DDS  .dds
   pcx        PCX  .pcx
   cur        CUR  .cur
+  ani        Animated cursor (ANI) (read only)  .ani
   xpm        XPM  .xpm
   xbm        XBM  .xbm
   wbmp       WBMP  .wbmp
@@ -34,24 +35,39 @@ Image:
   exr        OpenEXR (read only)  .exr
   hdr        Radiance HDR (read only)  .hdr
   fits       FITS (read only)  .fits .fts
+  hgt        SRTM elevation tile (read only)  .hgt
+  cal        CALS raster (read only)  .cal .cals
   jxr        JPEG XR (read only)  .jxr .wdp .hdp
-  xcf        XCF (read only)  .xcf
+  xcf        GIMP (XCF)  .xcf
+  kra        Krita (KRA) (read only)  .kra .kra~
+  pdn        Paint.NET (PDN)  .pdn
+  vtf        Valve Texture (VTF)  .vtf
+  blp        Blizzard Texture (BLP) (read only)  .blp
+  ilbm       IFF ILBM (Deluxe Paint) (read only)  .lbm .ilbm .iff
+  aseprite   Aseprite (read only)  .aseprite
   livp       Live Photo (LIVP) (read only)  .livp
+  exe        Windows program icon (EXE, DLL) (read only)  .exe .dll
   raw        RAW (read only)  .dng .cr2 .cr3 .crw .nef .nrw .arw .srf .sr2 .orf .rw2 .raf .pef .dcr .kdc .erf .mos .mrw .x3f .3fr .fff .iiq .mef .rwl .srw .raw
 Vector:
   svg        SVG  .svg
   svgz       SVGZ  .svgz
   eps        EPS  .eps .epsf .epsi
   ps         PS  .ps
-  ai         AI (read only)  .ai
+  ai         AI (read only)  .ai .ait
   emf        EMF  .emf
   wmf        WMF  .wmf
   cdr        CDR (read only)  .cdr
   cgm        CGM (read only)  .cgm
   plt        PLT (read only)  .plt .hpgl .hpg .hgl
   vsd        VSD (read only)  .vsd .vsdx
-  dst        DST (read only)  .dst
+  dst        DST  .dst
+  jef        JEF  .jef
+  pes        PES  .pes
   odg        ODG  .odg
+  canvas     Obsidian Canvas (read only)  .canvas
+  mol        MOL (read only)  .mol
+  xmind      XMind (read only)  .xmind
+  drawio     draw.io diagram (read only)  .drawio .dio
   fodg       FODG (read only)  .fodg
 Pdf:
   pdf        PDF  .pdf
@@ -62,12 +78,16 @@ Document:
   dotm       DOTM  .dotm
   doc        DOC  .doc
   dot        DOT (read only)  .dot
+  wbk        WBK (read only)  .wbk
   odt        ODT  .odt
   fodt       FODT  .fodt
   ott        OTT  .ott
   rtf        RTF  .rtf
   wps        WPS (read only)  .wps
   ofd        OFD (read only)  .ofd
+  xps        XPS (read only)  .xps
+  oxps       OpenXPS (read only)  .oxps
+  dwfx       DWFx (read only)  .dwfx
   wpd        WPD (read only)  .wpd
   lwp        LWP (read only)  .lwp
   abw        ABW (read only)  .abw .zabw
@@ -80,6 +100,9 @@ Document:
   pub        PUB (read only)  .pub
   eml        EML  .eml
   msg        MSG (read only)  .msg
+  pst        PST (read only)  .pst
+  p7m        P7M (read only)  .p7m
+  bak        BAK (read only)  .bak
 Hwp:
   hwpx       HWPX  .hwpx
   hwp        HWP  .hwp
@@ -89,6 +112,7 @@ Spreadsheet:
   xltx       XLTX  .xltx
   xls        XLS  .xls
   xlt        XLT  .xlt
+  xlsb       XLSB (read only)  .xlsb
   ods        ODS  .ods
   ots        OTS  .ots
   fods       FODS (read only)  .fods
@@ -97,12 +121,14 @@ Spreadsheet:
   et         ET (read only)  .et
   numbers    Numbers (read only)  .numbers
   sdc        SDC (read only)  .sdc
+  omv        OMV (read only)  .omv
 Presentation:
   pptx       PPTX  .pptx
   pptm       PPTM  .pptm
   potx       POTX  .potx
   potm       POTM  .potm
   ppsx       PPSX  .ppsx
+  ppsm       PPSM  .ppsm
   ppt        PPT  .ppt .pps .pot
   odp        ODP  .odp
   otp        OTP  .otp
@@ -111,7 +137,7 @@ Presentation:
   dps        DPS (read only)  .dps
   sda        SDA (read only)  .sda .sdd
 Text:
-  txt        TXT  .txt .log .py .pac .bat .cmd .command .lua .css .ps1 .sql .ahk .ini .rsc
+  txt        TXT  .txt .log .cxlog .py .pac .bat .cmd .command .lua .css .ps1 .sql .ahk .ini .rsc .c .h .cpp .cc .cxx .hpp .hh .hxx .cs .dart .hql .dbml .java .ino .pde .jsp .jsx .tsx
   md         Markdown  .md .markdown
   html       HTML  .html .htm .xhtml
   mhtml      MHTML (read only)  .mhtml .mht
@@ -131,10 +157,23 @@ Data:
   jsonl      JSON Lines  .jsonl .ndjson
   yaml       YAML  .yaml .yml
   toml       TOML  .toml
+  pal        PAL (color palette) (read only)  .pal
+  gpl        GPL (GIMP palette)  .gpl
+  act        ACT (Adobe Color Table)  .act
   xml        XML  .xml
   vcf        vCard  .vcf .vcard
   har        HAR (read only)  .har
   ics        iCalendar  .ics .ical
+  plist      Property list (read only)  .plist
+  mdb        Access database (Jet 4) (read only)  .mdb
+  scel       Sogou dictionary (read only)  .scel
+  nex        NEXUS  .nex .nxs .nexus
+  fasta      FASTA  .fasta .fa .fas .fna .faa
+  phy        PHYLIP  .phy .phylip
+  dna        SnapGene DNA (read only)  .dna
+  gb         GenBank  .gb .gbk .genbank
+  fcpxml     Final Cut Pro XML (read only)  .fcpxml
+  fcp7xml    Final Cut Pro 7 XML (Premiere)  .xml
 Ebook:
   epub       EPUB  .epub
   kepub      KEPUB  .kepub.epub .kepub
@@ -145,7 +184,7 @@ Ebook:
   prc        PRC (read only)  .prc
   fb2        FB2  .fb2
   cbz        CBZ  .cbz
-  cbr        CBR (read only)  .cbr
+  cbr        CBR  .cbr
   cb7        CB7 (read only)  .cb7
   cbt        CBT (read only)  .cbt
   cbc        CBC (read only)  .cbc
@@ -161,21 +200,22 @@ Ebook:
   tcr        TCR  .tcr
   oeb        OEB (read only)  .oeb .opf
 Video:
-  mp4        MP4  .mp4
+  mp4        MP4  .mp4 .mpg4
   m4v        M4V  .m4v
-  mov        MOV  .mov .qt
+  mov        MOV  .mov .qt .quicktime
   mkv        MKV  .mkv
   webm       WEBM  .webm
   avi        AVI  .avi .divx
   wmv        WMV  .wmv .asf
   flv        FLV  .flv .f4v
   mpg        MPEG  .mpg .mpeg .mpe .m1v .m2v .dat
-  ts         TS  .ts
+  ts         TS  .ts .trp
   m2ts       M2TS  .m2ts .mts .m2t
   3gp        3GP  .3gp .3gpp
   3g2        3G2  .3g2
   ogv        OGV  .ogv
   vob        VOB  .vob
+  ifo        DVD-Video folder (IFO) (read only)  .ifo
   mod        MOD (read only)  .mod .tod
   dv         DV  .dv .dif
   mxf        MXF  .mxf
@@ -185,13 +225,18 @@ Video:
   cavs       CAVS (read only)  .cavs
   usm        USM (read only)  .usm
   m4s        M4S (read only)  .m4s
+  m3u8       M3U8 (read only)  .m3u8
   dav        DAV (read only)  .dav
+  nov        NOV (read only)  .nov
+  bik        BIK (read only)  .bik
+  flc        FLIC (read only)  .flc .fli
   h265       H.265 (read only)  .h265 .265 .hevc
   h264       H.264 (read only)  .h264 .264
 Audio:
   mp3        MP3  .mp3
   m4a        M4A  .m4a
   m4b        M4B  .m4b
+  m4r        M4R  .m4r
   aac        AAC  .aac
   wav        WAV  .wav .wave
   flac       FLAC  .flac
@@ -219,8 +264,14 @@ Audio:
   dff        DFF (read only)  .dff
   dts        DTS (read only)  .dts
   spx        Speex (read only)  .spx
+  qta        QTA (read only)  .qta
+  xm         XM (FastTracker 2 module) (read only)  .xm
+  it         IT (Impulse Tracker module) (read only)  .it
+  s3m        S3M (Scream Tracker 3 module) (read only)  .s3m
+  mid        MIDI (read only)  .mid .midi
+  musicxml   MusicXML  .musicxml
 Archive:
-  zip        ZIP  .zip .wbpz
+  zip        ZIP  .zip .wbpz .skill
   7z         7Z  .7z
   rar        RAR (read only)  .rar
   tar        TAR  .tar
@@ -230,20 +281,37 @@ Archive:
   tar7z      TAR.7Z (read only)  .tar.7z
   tlz        TAR.LZ (read only)  .tar.lz .tlz
   tz         TAR.Z (read only)  .tar.z .tz
+  tzst       TAR.ZST (read only)  .tar.zst .tzst
   gz         GZ  .gz
   bz2        BZ2  .bz2 .bz
   xz         XZ  .xz
   lz         LZ (read only)  .lz
   lzma       LZMA (read only)  .lzma
   z          Z (read only)  .z
+  zst        ZST (read only)  .zst
   jar        JAR (read only)  .jar
+  zxp        ZXP (Adobe extension) (read only)  .zxp
+  nupkg      NUPKG (NuGet package) (read only)  .nupkg .snupkg
+  apks       APKS (Android split APKs) (read only)  .apks .xapk .apkm
+  aab        AAB (Android App Bundle) (read only)  .aab
+  msix       MSIX / AppX (Windows app package) (read only)  .msix .appx .msixbundle .appxbundle
+  msi        MSI (Windows Installer) (read only)  .msi
+  mcpack     Minecraft pack  .mcpack
+  mcaddon    Minecraft add-on  .mcaddon
+  mcworld    Minecraft world  .mcworld
+  mctemplate Minecraft world template  .mctemplate
+  mrpack     Modrinth modpack  .mrpack
+  gma        Garry's Mod addon (GMA)  .gma
+  vpk        Valve pak (VPK) (read only)  .vpk
+  bsp        Source map (BSP) (read only)  .bsp
   cab        CAB (read only)  .cab
   cpio       CPIO (read only)  .cpio
   deb        DEB (read only)  .deb
   rpm        RPM (read only)  .rpm
   dmg        DMG (read only)  .dmg
-  iso        ISO (read only)  .iso
+  iso        ISO  .iso
   img        IMG (read only)  .img
+  cue        CUE (BIN/CUE disc image) (read only)  .cue
   lha        LHA (read only)  .lha .lzh
   arj        ARJ (read only)  .arj
   alz        ALZ (read only)  .alz
@@ -252,6 +320,8 @@ Archive:
 Cad:
   dwg        DWG  .dwg
   dxf        DXF  .dxf
+  gerber     Gerber (read only)  .gbr .ger .gtl .gbl .gto .gbo .gts .gbs .gtp .gbp .gko .gm1
+  gcode      G-code (read only)  .gcode .gco .ngc
 Font:
   ttf        TTF  .ttf
   otf        OTF  .otf
@@ -259,6 +329,7 @@ Font:
   woff2      WOFF2  .woff2
   eot        EOT  .eot
   fon        FON (read only)  .fon
+  ttc        TTC (read only)  .ttc .otc
 Subtitle:
   srt        SRT  .srt
   ass        ASS  .ass
@@ -266,9 +337,11 @@ Subtitle:
   vtt        WebVTT  .vtt
   smi        SAMI  .smi .sami
   lrc        LRC  .lrc
+  krc        KRC (read only)  .krc
   ttml       TTML  .ttml .dfxp
   sub        MicroDVD  .sub
   scc        SCC (read only)  .scc
+  sup        Blu-ray subtitles (SUP) (read only)  .sup
 Model3D:
   glb        GLB  .glb
   gltf       glTF  .gltf
@@ -277,6 +350,9 @@ Model3D:
   3mf        3MF  .3mf
   ply        PLY  .ply
   fbx        FBX (read only)  .fbx
+  3ds        3DS (read only)  .3ds
+  mdl        Source model (MDL) (read only)  .mdl
+  smd        Studiomdl data (SMD)  .smd
 Geo:
   geojson    GeoJSON  .geojson
   kml        KML  .kml
@@ -284,5 +360,8 @@ Geo:
   gpx        GPX  .gpx
   shp        Shapefile  .shp
   fit        Garmin FIT (read only)  .fit
+  osm        OpenStreetMap (read only)  .osm
+  gpkg       GeoPackage (read only)  .gpkg
+  rtz        RTZ  .rtz
 
 Run 'filee formats <format>' to see what a format converts to.

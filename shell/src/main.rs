@@ -184,6 +184,7 @@ fn main() {
 fn apply_settings(settings: &serde_json::Value) {
     input::apply(settings);
     ui::tray::set_paused(settings.get("paused").and_then(|v| v.as_bool()).unwrap_or(false));
+    ui::tray::set_visible(ui::tray::shows_icon(settings));
     core::watch::apply(settings);
     core::integration::apply(settings);
 }
@@ -255,7 +256,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             files.retain(|f| seen.insert(f.to_string_lossy().to_lowercase()));
             if !files.is_empty() {
                 let (x, y) = input::last_cursor();
-                donut::show_for_files(x, y, files);
+                donut::show_for_files(x, y, files, false);
             }
             LRESULT(0)
         }
@@ -279,24 +280,33 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     }
 }
 
+/// Click mode for the file manager's selection (hold, key chord and click gestures).
+fn open_for_selection(x: i32, y: i32, back: bool) {
+    if paused() {
+        return;
+    }
+    let files = input::file_manager_selection();
+    if files.is_empty() {
+        info!("The selection gesture found no selected files");
+    } else {
+        donut::show_for_files(x, y, files, back);
+    }
+}
+
 fn handle_event(event: AppEvent) {
     match event {
-        AppEvent::Input(InputEvent::DragStarted { x, y }) => {
+        AppEvent::Input(InputEvent::DragStarted { x, y, back }) => {
             if !paused() {
-                donut::show_for_drag(x, y);
+                donut::show_for_drag(x, y, back);
                 input::set_watch_flip(true);
             }
         }
         AppEvent::Input(InputEvent::DragEnded) => donut::on_drag_gesture_ended(),
-        AppEvent::Input(InputEvent::SelectionGesture { x, y }) => {
-            if paused() {
-                return;
-            }
-            let files = input::file_manager_selection();
-            if files.is_empty() {
-                info!("The selection shortcut found no selected files");
-            } else {
-                donut::show_for_files(x, y, files);
+        AppEvent::Input(InputEvent::SelectionGesture { x, y, back }) => open_for_selection(x, y, back),
+        // Upstream opens Filee Connect where a click has no selection; the shell has no Connect, so it does nothing.
+        AppEvent::Input(InputEvent::ClickGesture { x, y }) => {
+            if input::file_manager_at(x, y) {
+                open_for_selection(x, y, false);
             }
         }
         AppEvent::Input(InputEvent::Flip) => donut::flip(),

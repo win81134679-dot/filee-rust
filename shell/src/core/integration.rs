@@ -82,17 +82,20 @@ pub const PDF_GROUPS: [PdfGroup; 2] = [
     },
 ];
 
-/// The PDF donut upstream 2.2.0 ships (`BuiltInData.PdfDonut`) and the one of its settings schema 9 to 17
-/// (`PdfDonutBefore18`, which upstream itself still replaces when untouched). The integration test
+/// The PDF donuts upstream ships or shipped, (front, back). The integration test
 /// `first_run_without_library_files_still_fills_the_donut` compares them with what a new upstream writes.
-pub const PDF_FRONT_DEFAULTS: [&[&str]; 2] = [
-    &["to-png", "to-jpg", "pdf-long-image", "to-docx", "pdf-slides", "to-txt", "to-md", "to-epub", "to-hwpx", "to-hwp",
-      "pdf-split", "merge-pdf"],
-    &["to-png", "to-jpg", "pdf-long-image", "to-docx", "to-txt", "to-md", "to-epub", "to-hwpx", "to-hwp", "to-tiff",
-      "pdf-split", "merge-pdf"],
+pub const PDF_DONUT_DEFAULTS: [(&[&str], &[&str]); 3] = [
+    // New installs of upstream 2.8.0: a shorter donut. Upgraded libraries keep the next one.
+    (&["to-png", "to-jpg", "to-docx", "to-xlsx", "pdf-slides", "to-txt", "to-hwpx", "to-hwp"],
+     &["pdf-edit", "pdf-split", "merge-pdf", "compress-pdf", "remove-metadata", "to-tiff", "to-html", "zip-all"]),
+    // `BuiltInData.PdfDonut`, settings schema 18 on.
+    (&["to-png", "to-jpg", "pdf-long-image", "to-docx", "pdf-slides", "to-txt", "to-md", "to-epub", "to-hwpx", "to-hwp",
+       "pdf-split", "merge-pdf"], PDF_BACK_BEFORE_2_8),
+    // `PdfDonutBefore18`, schema 9 to 17, which upstream itself still replaces when untouched.
+    (&["to-png", "to-jpg", "pdf-long-image", "to-docx", "to-txt", "to-md", "to-epub", "to-hwpx", "to-hwp", "to-tiff",
+       "pdf-split", "merge-pdf"], PDF_BACK_BEFORE_2_8),
 ];
-/// The back face of upstream's PDF donut.
-pub const PDF_BACK_DEFAULT: &[&str] = &["pdf-edit", "compress-pdf", "to-webp", "to-tiff", "to-html", "to-odt", "to-rtf",
+const PDF_BACK_BEFORE_2_8: &[&str] = &["pdf-edit", "compress-pdf", "to-webp", "to-tiff", "to-html", "to-odt", "to-rtf",
     "to-azw3", "to-cbz", "remove-metadata", "zip-all"];
 /// The `policy.json` value of a group left out because the user had arranged the PDF donut.
 pub const KEPT_USERS_DONUT: &str = "kept the user's own PDF donut";
@@ -106,9 +109,9 @@ pub fn pdf_donut_untouched(profiles: &Value) -> Option<bool> {
     };
     let (front, back) = (face("presetIds"), face("backPresetIds"));
     let owned = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let known = PDF_FRONT_DEFAULTS.iter().any(|base| {
+    let known = PDF_DONUT_DEFAULTS.iter().any(|(base_front, base_back)| {
         (0..1u32 << PDF_GROUPS.len()).any(|mask| {
-            let (mut f, mut b) = (owned(base), owned(PDF_BACK_DEFAULT));
+            let (mut f, mut b) = (owned(base_front), owned(base_back));
             for (_, group) in PDF_GROUPS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0) {
                 for id in f.iter_mut().chain(b.iter_mut()).filter(|id| *id == group.replaces) {
                     *id = group.id.into();
@@ -546,8 +549,8 @@ mod tests {
 
     #[test]
     fn upstreams_pdf_donut_with_or_without_our_groups_counts_as_untouched() {
-        for base in PDF_FRONT_DEFAULTS {
-            let mut profiles = pdf_profile(base.to_vec(), PDF_BACK_DEFAULT);
+        for (front, back) in PDF_DONUT_DEFAULTS {
+            let mut profiles = pdf_profile(front.to_vec(), back);
             assert_eq!(pdf_donut_untouched(&profiles), Some(true));
             for group in &PDF_GROUPS {
                 assert!(swap_in_pdf_profile(&mut profiles, group));
@@ -555,22 +558,28 @@ mod tests {
             }
         }
         // Only the second group (a machine where the first one never went in).
-        let mut profiles = pdf_profile(PDF_FRONT_DEFAULTS[0].to_vec(), PDF_BACK_DEFAULT);
-        assert!(swap_in_pdf_profile(&mut profiles, &PDF_GROUPS[1]));
-        assert_eq!(pdf_donut_untouched(&profiles), Some(true));
+        for (front, back) in PDF_DONUT_DEFAULTS {
+            let mut profiles = pdf_profile(front.to_vec(), back);
+            assert!(swap_in_pdf_profile(&mut profiles, &PDF_GROUPS[1]));
+            assert_eq!(pdf_donut_untouched(&profiles), Some(true));
+        }
+        // The front of one default with the back of another is somebody's own arrangement.
+        let mixed = pdf_profile(PDF_DONUT_DEFAULTS[0].0.to_vec(), PDF_DONUT_DEFAULTS[1].1);
+        assert_eq!(pdf_donut_untouched(&mixed), Some(false));
     }
 
     #[test]
     fn a_pdf_donut_the_user_arranged_is_not_untouched() {
-        let mut front = PDF_FRONT_DEFAULTS[0].to_vec();
+        let (default_front, default_back) = PDF_DONUT_DEFAULTS[1];
+        let mut front = default_front.to_vec();
         front.swap(0, 1); // moved a slice
-        assert_eq!(pdf_donut_untouched(&pdf_profile(front, PDF_BACK_DEFAULT)), Some(false));
-        let mut fewer = PDF_FRONT_DEFAULTS[0].to_vec();
+        assert_eq!(pdf_donut_untouched(&pdf_profile(front, default_back)), Some(false));
+        let mut fewer = default_front.to_vec();
         fewer.retain(|&id| id != "to-epub"); // took one off
-        assert_eq!(pdf_donut_untouched(&pdf_profile(fewer, PDF_BACK_DEFAULT)), Some(false));
-        let mut back = PDF_BACK_DEFAULT.to_vec();
+        assert_eq!(pdf_donut_untouched(&pdf_profile(fewer, default_back)), Some(false));
+        let mut back = default_back.to_vec();
         back.push("to-png"); // added one on the back
-        assert_eq!(pdf_donut_untouched(&pdf_profile(PDF_FRONT_DEFAULTS[0].to_vec(), &back)), Some(false));
+        assert_eq!(pdf_donut_untouched(&pdf_profile(default_front.to_vec(), &back)), Some(false));
         assert_eq!(pdf_donut_untouched(&serde_json::json!([{"id": "images"}])), None, "no PDF profile: nothing to decide");
         assert_eq!(pdf_donut_untouched(&Value::Null), None);
     }

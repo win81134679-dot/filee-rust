@@ -11,6 +11,9 @@ pub enum Kind {
     Drag,
     Hold,
     KeyChord,
+    /// Press and release the button without moving away (v2.8.0). Upstream opens the donut for the selection, or
+    /// Filee Connect without one; the shell does the former only.
+    Click,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +37,10 @@ pub struct Trigger {
     pub drag_threshold: i32,
     pub hold_ms: u32,
     pub scope: Scope,
+    /// Drag only: the modifiers may also be pressed after the drag started (`allowLateModifier`, default true).
+    pub allow_late_modifier: bool,
+    /// The gesture opens the donut on its back face (`face: "Back"`).
+    pub back: bool,
 }
 
 impl Trigger {
@@ -48,28 +55,40 @@ impl Trigger {
             drag_threshold: 0,
             hold_ms: 450,
             scope: Scope::FileManager,
+            allow_late_modifier: true,
+            back: false,
         }
     }
 
-    /// Upstream's defaults: Ctrl + left drag, Ctrl+Alt+Space.
+    /// Upstream's defaults: Ctrl + left drag, Ctrl+Alt+Space, Ctrl+Alt + left click anywhere.
     pub fn defaults() -> Vec<Trigger> {
         vec![
             Trigger::new(Kind::Drag, keys::CTRL, Button::Left, None),
             Trigger::new(Kind::KeyChord, keys::CTRL | keys::ALT, Button::None, Some("Space")),
+            Trigger { scope: Scope::Anywhere, ..Trigger::new(Kind::Click, keys::CTRL | keys::ALT, Button::Left, None) },
         ]
     }
 
+    /// A `kind` by name or number; None for one this build doesn't know.
+    fn parse_kind(v: &Value) -> Option<Kind> {
+        const KINDS: [(&str, Kind); 4] =
+            [("drag", Kind::Drag), ("hold", Kind::Hold), ("keychord", Kind::KeyChord), ("click", Kind::Click)];
+        match v {
+            Value::String(s) => KINDS.iter().find(|(name, _)| s.eq_ignore_ascii_case(name)).map(|(_, kind)| *kind),
+            Value::Number(n) => n.as_u64().and_then(|n| KINDS.get(n as usize)).map(|(_, kind)| *kind),
+            _ => None,
+        }
+    }
+
     fn from_json(v: &Value) -> Trigger {
-        let kind = match v.get("kind") {
-            Some(Value::String(s)) if s.eq_ignore_ascii_case("hold") => Kind::Hold,
-            Some(Value::String(s)) if s.eq_ignore_ascii_case("keychord") => Kind::KeyChord,
-            Some(Value::Number(n)) => match n.as_i64() {
-                Some(1) => Kind::Hold,
-                Some(2) => Kind::KeyChord,
-                _ => Kind::Drag,
-            },
-            _ => Kind::Drag,
-        };
+        // A missing kind is upstream's default (Drag). An unknown one (a newer Filee's) switches the gesture off:
+        // reading it as a drag would fire on things the user set up for something else.
+        let parsed = v.get("kind").map_or(Some(Kind::Drag), Trigger::parse_kind);
+        let kind = parsed.unwrap_or(Kind::Drag);
+        let flag = |key: &str| v.get(key).and_then(Value::as_bool).unwrap_or(false);
+        // A selection shortcut that converts the clipboard or opens "Clean" (v2.8.0) can't be done here, and falling
+        // back to the file manager's selection would show the donut for the wrong files.
+        let not_ours = matches!(kind, Kind::Hold | Kind::KeyChord) && (flag("clipboard") || flag("opensClean"));
         let scope = match v.get("scope") {
             Some(Value::String(s)) if s.eq_ignore_ascii_case("anywhere") => Scope::Anywhere,
             Some(Value::Number(n)) if n.as_i64() == Some(1) => Scope::Anywhere,
@@ -82,7 +101,7 @@ impl Trigger {
         };
         Trigger {
             id: v.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
-            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true) && parsed.is_some() && !not_ours,
             kind,
             modifiers,
             button,
@@ -90,6 +109,12 @@ impl Trigger {
             drag_threshold: v.get("dragThreshold").and_then(Value::as_i64).unwrap_or(0).clamp(0, 10_000) as i32,
             hold_ms: v.get("holdMilliseconds").and_then(Value::as_i64).unwrap_or(450).clamp(1, 60_000) as u32,
             scope,
+            allow_late_modifier: v.get("allowLateModifier").and_then(Value::as_bool).unwrap_or(true),
+            back: match v.get("face") {
+                Some(Value::String(s)) => s.eq_ignore_ascii_case("back"),
+                Some(Value::Number(n)) => n.as_i64() == Some(1),
+                _ => false,
+            },
         }
     }
 
@@ -106,11 +131,13 @@ impl Trigger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
     /// A drag passed its threshold (or its modifier came late): `InputEvent::DragStarted`.
-    DragStarted { x: i32, y: i32 },
+    DragStarted { x: i32, y: i32, back: bool },
     /// A drag was active and a mouse button went up: `InputEvent::DragEnded`.
     DragEnded { x: i32, y: i32 },
     /// A hold or key chord fired: `InputEvent::SelectionGesture`.
-    Selection { x: i32, y: i32 },
+    Selection { x: i32, y: i32, back: bool },
+    /// A click gesture's button came up where it went down: `InputEvent::ClickGesture`, at the press position.
+    Click { x: i32, y: i32 },
     /// Call `hold_elapsed(token)` after `ms` milliseconds.
     HoldTimer { token: u64, ms: u32 },
 }
@@ -119,6 +146,7 @@ pub enum Output {
 struct Armed {
     drag: Option<usize>,
     hold: Option<usize>,
+    click: Option<usize>,
     x: i32,
     y: i32,
     token: u64,
@@ -173,11 +201,12 @@ impl Detector {
         }
         let drag = self.first_in_scope(Kind::Drag, button, mods, x, y, scope);
         let hold = self.first_in_scope(Kind::Hold, button, mods, x, y, scope);
-        if drag.is_none() && hold.is_none() {
+        let click = self.first_in_scope(Kind::Click, button, mods, x, y, scope);
+        if drag.is_none() && hold.is_none() && click.is_none() {
             return Vec::new();
         }
         let token = now_ms ^ (x as i64).wrapping_mul(7919) as u64 ^ (y as i64) as u64;
-        self.armed = Some(Armed { drag, hold, x, y, token });
+        self.armed = Some(Armed { drag, hold, click, x, y, token });
         match hold {
             Some(h) => vec![Output::HoldTimer { token, ms: self.gestures[h].hold_ms }],
             None => Vec::new(),
@@ -191,79 +220,90 @@ impl Detector {
         } else {
             self.detect_drag_past_threshold(x, y)
         };
-        if fired {
-            self.drag_active = true;
-            vec![Output::DragStarted { x, y }]
-        } else {
-            Vec::new()
+        match fired {
+            Some(drag) => {
+                self.drag_active = true;
+                vec![Output::DragStarted { x, y, back: self.gestures[drag].back }]
+            }
+            None => Vec::new(),
         }
     }
 
     fn moved(&self, gesture: &Trigger, armed: &Armed, x: i32, y: i32) -> bool {
-        let t = if gesture.drag_threshold > 0 { gesture.drag_threshold } else { self.system_threshold };
+        let mut t = if gesture.drag_threshold > 0 { gesture.drag_threshold } else { self.system_threshold };
+        if gesture.kind == Kind::Click {
+            // A click tolerates more jitter than a drag needs to start.
+            t = t.saturating_mul(4).max(24);
+        }
         (x - armed.x).abs() > t || (y - armed.y).abs() > t
     }
 
-    fn detect_drag_past_threshold(&mut self, x: i32, y: i32) -> bool {
-        let mut armed = match self.armed {
-            Some(a) => a,
-            None => return false,
-        };
+    /// The drag gesture that just passed its threshold.
+    fn detect_drag_past_threshold(&mut self, x: i32, y: i32) -> Option<usize> {
+        let mut armed = self.armed?;
         if let Some(h) = armed.hold {
             if self.moved(&self.gestures[h], &armed, x, y) {
                 armed.hold = None;
             }
         }
+        if let Some(c) = armed.click {
+            if self.moved(&self.gestures[c], &armed, x, y) {
+                armed.click = None;
+            }
+        }
         if let Some(d) = armed.drag {
             if self.moved(&self.gestures[d], &armed, x, y) {
                 self.armed = None;
-                return true;
+                return Some(d);
             }
         }
-        self.armed = if armed.drag.is_none() && armed.hold.is_none() { None } else { Some(armed) };
-        false
+        let nothing = armed.drag.is_none() && armed.hold.is_none() && armed.click.is_none();
+        self.armed = (!nothing).then_some(armed);
+        None
     }
 
-    fn detect_late_modifier(&mut self, x: i32, y: i32, mods: u8, held: Button, scope: &mut ScopeFn) -> bool {
+    /// The drag gesture whose modifiers came after the button went down.
+    fn detect_late_modifier(&mut self, x: i32, y: i32, mods: u8, held: Button, scope: &mut ScopeFn) -> Option<usize> {
         if self.drag_active || self.late_rejected || self.paused || held == Button::None || mods == 0 {
-            return false;
+            return None;
         }
-        let late = match self
+        let late = self
             .gestures
             .iter()
-            .position(|g| g.kind == Kind::Drag && g.button == held && g.modifiers == mods)
-        {
-            Some(i) => i,
-            None => return false,
-        };
+            .position(|g| g.kind == Kind::Drag && g.allow_late_modifier && g.button == held && g.modifiers == mods)?;
         if scope(&self.gestures[late], x, y) {
-            return true;
+            return Some(late);
         }
         self.late_rejected = true;
-        false
+        None
     }
 
-    /// Any mouse button went up (the button isn't compared, like upstream).
-    pub fn mouse_up(&mut self, x: i32, y: i32) -> Vec<Output> {
+    /// A mouse button went up. Any button ends the press and a drag; only its own button completes a click.
+    pub fn mouse_up(&mut self, button: Button, x: i32, y: i32) -> Vec<Output> {
         self.last = (x, y);
-        self.armed = None;
+        let click = self
+            .armed
+            .take()
+            .filter(|a| a.click.is_some_and(|c| self.gestures[c].button == button))
+            .map(|a| Output::Click { x: a.x, y: a.y });
         let ended = self.drag_active;
         self.drag_active = false;
         self.late_rejected = false;
+        let mut out = Vec::new();
         if ended {
-            vec![Output::DragEnded { x, y }]
-        } else {
-            Vec::new()
+            out.push(Output::DragEnded { x, y });
         }
+        out.extend(click);
+        out
     }
 
     /// The hold timer for `token` ran out. Does not look at `paused` (the app does).
     pub fn hold_elapsed(&mut self, token: u64) -> Vec<Output> {
         if let Some(armed) = self.armed {
-            if armed.hold.is_some() && armed.token == token {
+            if let Some(hold) = armed.hold.filter(|_| armed.token == token) {
                 self.armed = None;
                 self.late_rejected = true;
-                return vec![Output::Selection { x: armed.x, y: armed.y }];
+                return vec![Output::Selection { x: armed.x, y: armed.y, back: self.gestures[hold].back }];
             }
         }
         Vec::new()
@@ -275,17 +315,13 @@ impl Detector {
             return Vec::new();
         }
         let (x, y) = self.last;
-        let hit = self.gestures.iter().any(|g| {
+        let hit = self.gestures.iter().find(|g| {
             g.kind == Kind::KeyChord
                 && g.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key))
                 && g.modifiers == mods
                 && scope(g, x, y)
         });
-        if hit {
-            vec![Output::Selection { x, y }]
-        } else {
-            Vec::new()
-        }
+        hit.map(|g| Output::Selection { x, y, back: g.back }).into_iter().collect()
     }
 }
 
@@ -300,6 +336,9 @@ mod tests {
     }
     fn hold(mods: u8, button: Button, ms: u32) -> Trigger {
         Trigger { hold_ms: ms, ..Trigger::new(Kind::Hold, mods, button, None) }
+    }
+    fn click(mods: u8, button: Button) -> Trigger {
+        Trigger::new(Kind::Click, mods, button, None)
     }
     fn chord(mods: u8, key: &str) -> Trigger {
         Trigger::new(Kind::KeyChord, mods, Button::None, Some(key))
@@ -329,7 +368,7 @@ mod tests {
         // 5 on one axis fires, at the position of that move event
         assert_eq!(
             d.mouse_move(105, 100, CTRL, Button::Left, &mut yes),
-            vec![Output::DragStarted { x: 105, y: 100 }]
+            vec![Output::DragStarted { x: 105, y: 100, back: false }]
         );
     }
 
@@ -359,15 +398,15 @@ mod tests {
         d.mouse_move(50, 0, CTRL, Button::Left, &mut yes);
         // moving more doesn't start another drag
         assert!(d.mouse_move(90, 0, CTRL, Button::Left, &mut yes).is_empty());
-        assert_eq!(d.mouse_up(90, 3), vec![Output::DragEnded { x: 90, y: 3 }]);
-        assert!(d.mouse_up(90, 3).is_empty());
+        assert_eq!(d.mouse_up(Button::Left, 90, 3), vec![Output::DragEnded { x: 90, y: 3 }]);
+        assert!(d.mouse_up(Button::Left, 90, 3).is_empty());
     }
 
     #[test]
     fn up_without_drag_gives_no_end() {
         let mut d = det(&[drag(CTRL, Button::Left)]);
         d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
-        assert!(d.mouse_up(1, 1).is_empty());
+        assert!(d.mouse_up(Button::Left, 1, 1).is_empty());
         // and the press is disarmed: moving afterwards (button no longer held) does nothing
         assert!(d.mouse_move(100, 100, CTRL, Button::None, &mut yes).is_empty());
     }
@@ -410,11 +449,11 @@ mod tests {
         // Ctrl arrives mid-drag: fires immediately, at that move's position
         assert_eq!(
             d.mouse_move(61, 10, CTRL, Button::Left, &mut yes),
-            vec![Output::DragStarted { x: 61, y: 10 }]
+            vec![Output::DragStarted { x: 61, y: 10, back: false }]
         );
         // only once
         assert!(d.mouse_move(62, 10, CTRL, Button::Left, &mut yes).is_empty());
-        assert_eq!(d.mouse_up(62, 10).len(), 1);
+        assert_eq!(d.mouse_up(Button::Left, 62, 10).len(), 1);
     }
 
     #[test]
@@ -432,7 +471,7 @@ mod tests {
         assert!(d.mouse_move(20, 10, CTRL, Button::Left, &mut no).is_empty());
         // even if the pointer moves into scope, this press stays rejected
         assert!(d.mouse_move(30, 10, CTRL, Button::Left, &mut yes).is_empty());
-        d.mouse_up(30, 10);
+        d.mouse_up(Button::Left, 30, 10);
         d.mouse_down(Button::Left, 10, 10, 0, 0, &mut yes);
         assert_eq!(d.mouse_move(31, 10, CTRL, Button::Left, &mut yes).len(), 1);
     }
@@ -459,7 +498,7 @@ mod tests {
         };
         // small jitter keeps the hold
         assert!(d.mouse_move(33, 42, CTRL, Button::Left, &mut yes).is_empty());
-        assert_eq!(d.hold_elapsed(token), vec![Output::Selection { x: 30, y: 40 }]);
+        assert_eq!(d.hold_elapsed(token), vec![Output::Selection { x: 30, y: 40, back: false }]);
         // fires once
         assert!(d.hold_elapsed(token).is_empty());
     }
@@ -482,7 +521,7 @@ mod tests {
             Output::HoldTimer { token, .. } => token,
             _ => unreachable!(),
         };
-        d.mouse_up(0, 0);
+        d.mouse_up(Button::Left, 0, 0);
         assert!(d.hold_elapsed(t1).is_empty());
         let t2 = match d.mouse_down(Button::Left, 0, 0, CTRL, 2, &mut yes)[0] {
             Output::HoldTimer { token, .. } => token,
@@ -523,7 +562,7 @@ mod tests {
             Output::HoldTimer { token, .. } => token,
             _ => unreachable!(),
         };
-        assert_eq!(d.mouse_move(10, 0, CTRL, Button::Left, &mut yes), vec![Output::DragStarted { x: 10, y: 0 }]);
+        assert_eq!(d.mouse_move(10, 0, CTRL, Button::Left, &mut yes), vec![Output::DragStarted { x: 10, y: 0, back: false }]);
         assert!(d.hold_elapsed(token).is_empty());
     }
 
@@ -553,7 +592,7 @@ mod tests {
     fn key_chord_needs_exact_modifiers_and_key_case_insensitive() {
         let mut d = det(&[chord(CTRL | ALT, "Space")]);
         d.mouse_move(300, 200, 0, Button::None, &mut yes);
-        assert_eq!(d.key_down("Space", CTRL | ALT, &mut yes), vec![Output::Selection { x: 300, y: 200 }]);
+        assert_eq!(d.key_down("Space", CTRL | ALT, &mut yes), vec![Output::Selection { x: 300, y: 200, back: false }]);
         assert_eq!(d.key_down("space", CTRL | ALT, &mut yes).len(), 1);
         assert!(d.key_down("Space", CTRL, &mut yes).is_empty());
         assert!(d.key_down("Space", CTRL | ALT | SHIFT, &mut yes).is_empty());
@@ -563,18 +602,18 @@ mod tests {
     #[test]
     fn key_chord_position_is_zero_without_mouse_events_and_seedable() {
         let mut d = det(&[chord(CTRL, "Q")]);
-        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 0, y: 0 }]);
+        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 0, y: 0, back: false }]);
         d.set_last_position(12, 34);
-        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 12, y: 34 }]);
+        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 12, y: 34, back: false }]);
     }
 
     #[test]
     fn key_chord_uses_the_last_position_from_any_mouse_event() {
         let mut d = det(&[chord(CTRL, "Q")]);
         d.mouse_down(Button::Left, 5, 6, 0, 0, &mut yes);
-        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 5, y: 6 }]);
-        d.mouse_up(8, 9);
-        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 8, y: 9 }]);
+        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 5, y: 6, back: false }]);
+        d.mouse_up(Button::Left, 8, 9);
+        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 8, y: 9, back: false }]);
     }
 
     #[test]
@@ -607,7 +646,7 @@ mod tests {
         // the armed press still resolves (upstream checks Paused only at press, key and late-modifier time)
         assert_eq!(d.mouse_move(50, 0, CTRL, Button::Left, &mut yes).len(), 1);
         // but the end is still reported so the donut can close
-        assert_eq!(d.mouse_up(50, 0).len(), 1);
+        assert_eq!(d.mouse_up(Button::Left, 50, 0).len(), 1);
     }
 
     #[test]
@@ -619,7 +658,7 @@ mod tests {
         // not armed any more: the move goes through the late-modifier path, and Ctrl is held, so it still fires there
         assert_eq!(d.mouse_move(50, 0, CTRL, Button::Left, &mut yes).len(), 1);
         // without the modifier it would not
-        d.mouse_up(50, 0);
+        d.mouse_up(Button::Left, 50, 0);
         d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
         d.configure(&g);
         assert!(d.mouse_move(50, 0, 0, Button::Left, &mut yes).is_empty());
@@ -634,7 +673,7 @@ mod tests {
         // Ctrl press: the first Ctrl gesture (threshold 4) wins
         d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
         assert_eq!(d.mouse_move(5, 0, CTRL, Button::Left, &mut yes).len(), 1);
-        d.mouse_up(5, 0);
+        d.mouse_up(Button::Left, 5, 0);
         // Alt press: its own threshold (10)
         d.mouse_down(Button::Left, 0, 0, ALT, 0, &mut yes);
         assert!(d.mouse_move(10, 0, ALT, Button::Left, &mut yes).is_empty());
@@ -674,11 +713,148 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_kind_disables_the_gesture_instead_of_becoming_a_drag() {
+        let list = Trigger::parse_list(&json!({"triggers": [
+            {"kind":"Shake","modifiers":"Ctrl","button":"Left"},
+            {"kind":9,"modifiers":"Ctrl","button":"Left"},
+            {"modifiers":"Ctrl","button":"Left"}
+        ]}));
+        assert!(!list[0].enabled && !list[1].enabled);
+        // a missing kind is upstream's default, Drag
+        assert!(list[2].enabled && list[2].kind == Kind::Drag);
+    }
+
+    #[test]
+    fn clipboard_and_clean_shortcuts_are_disabled() {
+        // v2.8.0: they act on the clipboard / open "Clean"; the shell would open the donut for the wrong files.
+        let list = Trigger::parse_list(&json!({"triggers": [
+            {"kind":"KeyChord","modifiers":"Ctrl","key":"Q","clipboard":true},
+            {"kind":"KeyChord","modifiers":"Ctrl","key":"W","opensClean":true},
+            {"kind":"Hold","modifiers":"Ctrl","button":"Left","clipboard":true},
+            {"kind":"KeyChord","modifiers":"Ctrl","key":"E","clipboard":false,"opensClean":false},
+            {"kind":"Drag","modifiers":"Ctrl","button":"Left","clipboard":true}
+        ]}));
+        // upstream only reads the two flags for selection gestures: a drag that still carries one stays
+        let enabled: Vec<bool> = list.iter().map(|t| t.enabled).collect();
+        assert_eq!(enabled, [false, false, false, true, true]);
+    }
+
+    // ---- v2.8.0: late modifier switch, back face, click ----
+
+    #[test]
+    fn a_drag_without_allow_late_modifier_needs_the_modifier_at_the_press() {
+        let list = Trigger::parse_list(&json!({"triggers": [{"kind":"Drag","modifiers":"Ctrl","button":"Left","allowLateModifier":false}]}));
+        let mut d = det(&list);
+        d.mouse_down(Button::Left, 0, 0, 0, 0, &mut yes);
+        assert!(d.mouse_move(50, 0, CTRL, Button::Left, &mut yes).is_empty());
+        d.mouse_up(Button::Left, 50, 0);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert_eq!(d.mouse_move(50, 0, CTRL, Button::Left, &mut yes).len(), 1);
+    }
+
+    #[test]
+    fn a_gesture_can_open_the_back_face() {
+        let list = Trigger::parse_list(&json!({"triggers": [
+            {"kind":"Drag","modifiers":"Ctrl","button":"Left","face":"Back"},
+            {"kind":"Hold","modifiers":"Shift","button":"Left","face":1},
+            {"kind":"KeyChord","modifiers":"Ctrl","key":"Q","face":"Back"},
+            {"kind":"Drag","modifiers":"Alt","button":"Left","face":"Front"}
+        ]}));
+        assert_eq!(list.iter().map(|t| t.back).collect::<Vec<_>>(), [true, true, true, false]);
+        let mut d = det(&list);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert_eq!(d.mouse_move(50, 0, CTRL, Button::Left, &mut yes), vec![Output::DragStarted { x: 50, y: 0, back: true }]);
+        d.mouse_up(Button::Left, 50, 0);
+        // the late modifier path keeps the gesture's face
+        d.mouse_down(Button::Left, 0, 0, 0, 0, &mut yes);
+        assert_eq!(d.mouse_move(9, 0, CTRL, Button::Left, &mut yes), vec![Output::DragStarted { x: 9, y: 0, back: true }]);
+        d.mouse_up(Button::Left, 9, 0);
+        let token = match d.mouse_down(Button::Left, 1, 2, SHIFT, 3, &mut yes)[0] {
+            Output::HoldTimer { token, .. } => token,
+            _ => unreachable!(),
+        };
+        assert_eq!(d.hold_elapsed(token), vec![Output::Selection { x: 1, y: 2, back: true }]);
+        assert_eq!(d.key_down("Q", CTRL, &mut yes), vec![Output::Selection { x: 1, y: 2, back: true }]);
+    }
+
+    #[test]
+    fn click_fires_on_release_at_the_press_position() {
+        let mut d = det(&[click(CTRL | ALT, Button::Left)]);
+        assert!(d.mouse_down(Button::Left, 100, 100, CTRL | ALT, 0, &mut yes).is_empty());
+        // within max(24, 4 x 4 px) on each axis it is still a click
+        assert!(d.mouse_move(124, 76, CTRL | ALT, Button::Left, &mut yes).is_empty());
+        assert_eq!(d.mouse_up(Button::Left, 124, 76), vec![Output::Click { x: 100, y: 100 }]);
+        assert!(d.mouse_up(Button::Left, 124, 76).is_empty());
+    }
+
+    #[test]
+    fn click_is_cancelled_by_moving_away_and_by_another_button() {
+        let mut d = det(&[click(CTRL, Button::Left)]);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert!(d.mouse_move(25, 0, CTRL, Button::Left, &mut yes).is_empty());
+        // moving back doesn't revive it
+        d.mouse_move(0, 0, CTRL, Button::Left, &mut yes);
+        assert!(d.mouse_up(Button::Left, 0, 0).is_empty());
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert!(d.mouse_up(Button::Right, 0, 0).is_empty());
+        assert!(d.mouse_up(Button::Left, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn click_threshold_is_four_times_the_gesture_threshold_when_larger() {
+        let mut d = det(&[Trigger { drag_threshold: 10, ..click(CTRL, Button::Left) }]);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        d.mouse_move(40, 0, CTRL, Button::Left, &mut yes);
+        assert_eq!(d.mouse_up(Button::Left, 40, 0).len(), 1);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        d.mouse_move(41, 0, CTRL, Button::Left, &mut yes);
+        assert!(d.mouse_up(Button::Left, 41, 0).is_empty());
+    }
+
+    #[test]
+    fn a_drag_or_a_hold_sharing_the_press_wins_over_the_click() {
+        let mut d = det(&[drag(CTRL, Button::Left), click(CTRL, Button::Left)]);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert_eq!(d.mouse_move(5, 0, CTRL, Button::Left, &mut yes).len(), 1);
+        assert_eq!(d.mouse_up(Button::Left, 5, 0), vec![Output::DragEnded { x: 5, y: 0 }]);
+        // without moving, the same press is a click
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert_eq!(d.mouse_up(Button::Left, 0, 0), vec![Output::Click { x: 0, y: 0 }]);
+        let mut d = det(&[hold(CTRL, Button::Left, 300), click(CTRL, Button::Left)]);
+        let token = match d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes)[0] {
+            Output::HoldTimer { token, .. } => token,
+            _ => unreachable!(),
+        };
+        assert_eq!(d.hold_elapsed(token).len(), 1);
+        assert!(d.mouse_up(Button::Left, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn click_needs_its_scope_and_is_off_while_paused() {
+        let mut d = det(&[click(CTRL, Button::Left)]);
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut no);
+        assert!(d.mouse_up(Button::Left, 0, 0).is_empty());
+        d.paused = true;
+        d.mouse_down(Button::Left, 0, 0, CTRL, 0, &mut yes);
+        assert!(d.mouse_up(Button::Left, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn click_parses_by_name_and_number() {
+        let list = Trigger::parse_list(&json!({"triggers": [
+            {"kind":"Click","modifiers":"Ctrl, Alt","button":"Left","scope":"Anywhere"},
+            {"kind":3,"modifiers":"Ctrl","button":"Left"}
+        ]}));
+        assert!(list.iter().all(|t| t.enabled && t.kind == Kind::Click));
+    }
+
+    #[test]
     fn missing_triggers_means_defaults_empty_means_none() {
         assert_eq!(Trigger::parse_list(&json!({})), Trigger::defaults());
         assert!(Trigger::parse_list(&json!({"triggers": []})).is_empty());
         let d = Trigger::defaults();
         assert_eq!((d[0].kind, d[0].modifiers, d[0].button), (Kind::Drag, CTRL, Button::Left));
         assert_eq!((d[1].kind, d[1].modifiers, d[1].key.as_deref()), (Kind::KeyChord, CTRL | ALT, Some("Space")));
+        assert_eq!((d[2].kind, d[2].modifiers, d[2].button, d[2].scope), (Kind::Click, CTRL | ALT, Button::Left, Scope::Anywhere));
     }
 }

@@ -13,8 +13,9 @@ use serde_json::Value;
 use crate::core::{hosted, util};
 use crate::{info, warn};
 
-/// The schema this build knows (upstream `AppSettings.CurrentSchemaVersion`).
-pub const SCHEMA_VERSION: i64 = 54;
+/// The schema this build knows (upstream `AppSettings.CurrentSchemaVersion`; `build_release.py` compares the two:
+/// with another number nothing would be written, no pause, no 300 DPI, no history).
+pub const SCHEMA_VERSION: i64 = 149;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataFile {

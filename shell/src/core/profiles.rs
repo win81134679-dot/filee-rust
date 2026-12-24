@@ -1,6 +1,7 @@
 //! ProfileSelector, BuildFace and PresetAvailability (spec 01 §5): which profile the dropped files get, what its
 //! two donut faces look like, and which slices are dimmed and why.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -17,6 +18,12 @@ const COMPANIONS: [&str; 17] = [
 
 /// `SameAsSource`.
 const SAME: &str = "*";
+
+/// `SameAsAudio` (v2.8.0): a video's sound track copied out in the format that holds its codec.
+const SAME_AUDIO: &str = "*audio";
+
+/// Targets that take a folder as it is (`BuiltInData.SupportsFolderTarget`).
+const FOLDER_TARGETS: [&str; 7] = ["iso", "zip", "7z", "tar", "tgz", "tbz2", "txz"];
 
 /// Writable single-frame raster formats the interactive crop works on.
 const CROP_FORMATS: [&str; 11] = ["jpg", "png", "webp", "bmp", "avif", "jxl", "jp2", "tga", "qoi", "dds", "pcx"];
@@ -103,12 +110,13 @@ fn nonblank(v: &str) -> bool {
     !v.trim().is_empty()
 }
 
-/// Unknown kinds read as Group (upstream's lenient converter); missing means Convert.
+/// Unknown kinds read as Group (upstream's lenient converter); missing means Convert. "Copy" is CopyToFolder.
 fn kind(preset: &Value) -> &'static str {
     match preset.get("kind").and_then(Value::as_str) {
         None => "Convert",
         Some(k) if k.eq_ignore_ascii_case("convert") => "Convert",
         Some(k) if k.eq_ignore_ascii_case("tool") => "Tool",
+        Some(k) if k.eq_ignore_ascii_case("copytofolder") => "Copy",
         Some(_) => "Group",
     }
 }
@@ -117,8 +125,18 @@ fn is_group(p: &Value) -> bool {
     kind(p) == "Group"
 }
 
+/// Upstream's `IsTool`: not a conversion the CLI runs (CopyToFolder included).
 fn is_tool(p: &Value) -> bool {
-    kind(p) == "Tool"
+    matches!(kind(p), "Tool" | "Copy")
+}
+
+fn is_copy(p: &Value) -> bool {
+    kind(p) == "Copy"
+}
+
+/// `BuiltInData.AcceptsFolders`.
+fn accepts_folders(p: &Value) -> bool {
+    !is_group(p) && (is_copy(p) || FOLDER_TARGETS.contains(&target(p)))
 }
 
 fn tool_name(p: &Value) -> Option<&str> {
@@ -215,8 +233,12 @@ fn display_name(ctx: &Ctx, p: &Value) -> String {
     }
 }
 
-/// `DonutName` (key + ".donut") or `RingName` (key + ".short"), else the display name.
+/// `DonutName` (key + ".donut") or `RingName` (key + ".short"), else the display name; the preset's own
+/// `shortName` wins over all of them.
 fn suffixed_name(ctx: &Ctx, p: &Value, suffix: &str) -> String {
+    if nonblank(s(p, "shortName")) {
+        return s(p, "shortName").trim().to_string();
+    }
     if nonblank(s(p, "name")) {
         return s(p, "name").to_string();
     }
@@ -255,6 +277,11 @@ fn cat_is(f: &Format, categories: &[&str]) -> bool {
     categories.contains(&f.category.as_str())
 }
 
+/// `FileFormat.IsSound`: an audio format that holds sound, not notes (the CLI's list doesn't say which is which).
+fn is_sound(f: &Format) -> bool {
+    f.category == "Audio" && !matches!(f.id.as_str(), "mid" | "musicxml")
+}
+
 fn route_of(ctx: &Ctx, from: &str, to: &str) -> Route {
     ctx.routes.route(ctx.table, from, to)
 }
@@ -281,26 +308,35 @@ fn tool_reason(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Option<Reason>
     let id = s(preset, "id");
     match tool_name(preset) {
         Some("clip") => {
-            let videos: Vec<&&Format> = formats.iter().filter(|f| f.category == "Video").collect();
-            if videos.is_empty() {
+            // A disc folder's IFO can't be cut: a disc has titles to choose from first.
+            let media: Vec<&&Format> =
+                formats.iter().filter(|f| (f.category == "Video" || is_sound(f)) && f.id != "ifo").collect();
+            if media.is_empty() {
                 return Some(reason("error.unsupported_source"));
             }
-            // A clip is cut without re-encoding the format it is in (one conversion step): the video format must be
-            // writable, or reachable as MP4.
-            let ok = |r: Route| usable(r);
-            if videos.iter().any(|f| f.writable || ok(route_of(ctx, &f.id, "mp4"))) {
+            // A clip is cut without re-encoding the format it is in (one conversion step): that format must be
+            // writable, or reachable as MP4 (MP3 for a sound).
+            let fallback = |f: &Format| if is_sound(f) { "mp3" } else { "mp4" };
+            if media.iter().any(|f| f.writable || usable(route_of(ctx, &f.id, fallback(f)))) {
                 return Some(None);
             }
-            if videos.iter().any(|f| route_of(ctx, &f.id, "mp4") == Route::Later) {
-                return Some(needs_package("MP4"));
+            if let Some(f) = media.iter().find(|f| route_of(ctx, &f.id, fallback(f)) == Route::Later) {
+                return Some(needs_package(&fallback(f).to_uppercase()));
             }
             return Some(reason("error.no_route"));
         }
-        Some("image-edit") => {
+        // One picture among the files is enough: the others are left out when the window opens. "Shift dates" upstream
+        // also asks whether ExifTool writes the picture's format; the window lists the ones it can't.
+        Some("image-edit" | "hide" | "annotate" | "background" | "upscale" | "shift-dates") => {
             return Some(if formats.iter().any(|f| f.category == "Image") { None } else { reason("error.images_only") });
         }
-        Some("hide") => {
-            return Some(if formats.iter().any(|f| f.category == "Image") { None } else { reason("error.images_only") });
+        Some("clean") => {
+            let takes = formats.iter().any(|f| cat_is(f, &["Image", "Pdf"]));
+            return Some(if takes { None } else { reason("error.unsupported_source") });
+        }
+        Some("metadata") => {
+            let takes = formats.iter().any(|f| cat_is(f, &["Image", "Pdf", "Video"]) || is_sound(f));
+            return Some(if takes { None } else { reason("error.unsupported_source") });
         }
         _ => {}
     }
@@ -330,7 +366,22 @@ fn tool_reason(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Option<Reason>
 
 /// `PresetAvailability.Evaluate`: None when at least one of `formats` can be converted with the preset.
 pub fn availability(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Reason {
-    if let Some(decided) = tool_reason(ctx, preset, formats) {
+    // "Copy to folder" copies anything, byte for byte.
+    if is_copy(preset) {
+        return None;
+    }
+    // Folders only go to the presets that take them as they are; the others judge the files beside them.
+    let mut formats: Vec<&Format> = formats.to_vec();
+    if formats.iter().any(|f| f.id == "folder") {
+        if accepts_folders(preset) {
+            return None;
+        }
+        formats.retain(|f| f.id != "folder");
+        if formats.is_empty() {
+            return reason("error.no_route");
+        }
+    }
+    if let Some(decided) = tool_reason(ctx, preset, &formats) {
         return decided;
     }
     let tgt = target(preset);
@@ -347,12 +398,19 @@ pub fn availability(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Reason {
         return reason("error.unsupported_source");
     }
 
-    let mut formats: Vec<&Format> = formats.to_vec();
     let edits_picture = edits_picture(preset);
     if tgt == SAME && edits_picture {
         formats.retain(|f| f.category == "Image");
         if formats.is_empty() {
             return reason("error.images_only");
+        }
+    }
+
+    // "Same format as the audio" copies a video's sound: a picture or a song has no video to take it from.
+    if tgt == SAME_AUDIO {
+        formats.retain(|f| f.category == "Video");
+        if formats.is_empty() {
+            return reason("error.unsupported_source");
         }
     }
 
@@ -382,6 +440,17 @@ pub fn availability(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Reason {
             return needs_package(&display_target(ctx, "png"));
         }
         return reason("error.no_route");
+    }
+
+    // "Caption": Whisper transcribes the speech of a video or a sound into subtitles. `filee-cli formats mp3` lists no
+    // srt (a route of its own upstream), so the listed routes can't decide this one.
+    if b(preset, &["media", "caption"]) && matches!(tgt, "srt" | "txt") {
+        let speech = |f: &&Format| f.category == "Video" || is_sound(f);
+        if formats.iter().any(|f| speech(f) || f.id == "iso") {
+            // No engine transcribes a disc.
+            let takes = formats.iter().any(|f| speech(f) && f.id != "ifo");
+            return if takes { None } else { reason("error.unsupported_source") };
+        }
     }
 
     // Merge videos / audio / video from images.
@@ -414,8 +483,10 @@ pub fn availability(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Reason {
     let ocr_targets = ["pdf", "docx", "txt", "md", "hwpx"];
     let mut copies_unturned = false;
     let mut later = false;
+    // Matroska audio holds any codec, so "same format as the audio" stands or falls with it.
+    let shown = if tgt == SAME_AUDIO { "mka" } else { tgt };
     for f in &formats {
-        let to = if tgt == SAME { f.id.as_str() } else { tgt };
+        let to = if tgt == SAME { f.id.as_str() } else { shown };
         let ocr = b(preset, &["pdf", "ocr"]) && ocr_targets.contains(&tgt) && (f.id == "pdf" || f.category == "Image");
         if merge && f.id == "pdf" && !turns && !ocr {
             return None;
@@ -444,7 +515,7 @@ pub fn availability(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> Reason {
         return reason("error.cannot_turn");
     }
     if later {
-        return needs_package(&display_target(ctx, tgt));
+        return needs_package(&display_target(ctx, shown));
     }
     reason("error.no_route")
 }
@@ -468,6 +539,7 @@ fn edits_picture(preset: &Value) -> bool {
         || b(image, &["trimTransparent"])
         || b(image, &["removeBackground"])
         || b(image, &["maxCompression"])
+        || image.get("cleanScan").and_then(Value::as_str).is_some_and(|v| !v.eq_ignore_ascii_case("off"))
         || speed
         || image.get("customSize").is_some_and(|v| !v.is_null())
         || image.get("minShortEdge").is_some_and(|v| !v.is_null())
@@ -483,19 +555,55 @@ fn reason_text(ctx: &Ctx, r: &Reason) -> Option<String> {
 // ---------------------------------------------------------------------------------------------------------------
 // BuildFace
 
-/// How a slice runs when picked.
-fn action_of(preset: &Value, file_count: usize) -> SliceAction {
+fn joins_into_one_media(preset: &Value) -> bool {
+    (b(preset, &["media", "joinIntoOne"]) || b(preset, &["media", "slideshow"])) && matches!(target(preset), "mp4" | "m4a")
+}
+
+/// `AskedDvd`: a disc image on a video, sound or subtitle preset first asks which title and tracks.
+fn asks_for_dvd_title(ctx: &Ctx, preset: &Value, formats: &[&Format]) -> bool {
+    if !formats.iter().any(|f| matches!(f.id.as_str(), "iso" | "ifo")) {
+        return false;
+    }
+    let tgt = target(preset);
+    let chosen = preset.get("media").and_then(|m| m.get("dvd")).is_some_and(|d| !d.is_null());
+    let frames = b(preset, &["media", "frameSequence"]) && matches!(tgt, "mp4" | "mov" | "mkv" | "webm");
+    if chosen || frames || joins_into_one_media(preset) {
+        return false;
+    }
+    let format = ctx.table.by_id(tgt);
+    let plays = format.is_some_and(|f| f.category == "Video" || is_sound(f));
+    let subtitles = tgt == "txt" || format.is_some_and(|f| f.category == "Subtitle");
+    plays || (subtitles && !b(preset, &["media", "caption"]))
+}
+
+/// How a slice runs when picked. The hosted Filee goes through upstream's own dispatch, which ends in an ordinary
+/// conversion when there turns out to be nothing to ask: handing over too much is safe, too little is not.
+fn action_of(ctx: &Ctx, preset: &Value, formats: &[&Format], file_count: usize) -> SliceAction {
     if is_group(preset) {
         return SliceAction::Group;
     }
-    if is_tool(preset) || b(preset, &["output", "askEveryTime"]) {
+    if is_tool(preset) {
         return SliceAction::Hosted;
     }
     let tgt = target(preset);
+    let has = |id: &str| formats.iter().any(|f| f.id == id);
     let merges_pdf = b(preset, &["pdf", "mergeIntoSingle"]) && tgt == "pdf";
-    let media = (b(preset, &["media", "joinIntoOne"]) || b(preset, &["media", "slideshow"])) && matches!(tgt, "mp4" | "m4a");
     let merges_images = b(preset, &["image", "joinIntoOne"]);
-    if merges_pdf || media || (merges_images && file_count > 1) {
+    let stacks_bands = tgt == "tiff"
+        && preset.get("image").and_then(|i| i.get("rasterBands")).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case("stack"));
+    let merges = merges_pdf || joins_into_one_media(preset) || ((merges_images || stacks_bands) && file_count > 1);
+    // The command line switches "move the original to the Recycle Bin" off.
+    let saves = b(preset, &["output", "askEveryTime"]) || b(preset, &["output", "trashOriginalAfterConvert"]);
+    // "Ask every time" options: the CLI would convert without asking.
+    let asks = b(preset, &["askCompression"])
+        || (b(preset, &["pdf", "askPageRange"]) && has("pdf"))
+        || (b(preset, &["media", "askRingtonePart"]) && tgt == "m4r" && formats.iter().any(|f| is_sound(f)))
+        || (b(preset, &["archive", "askIsoVolumeLabel"]) && tgt == "iso")
+        || (b(preset, &["image", "adjustEachRaw"]) && has("raw") && ctx.table.by_id(tgt).is_some_and(|f| f.category == "Image"))
+        // Cleaning breaks a digital signature: signed PDFs are asked about first.
+        || (b(preset, &["pdf", "cleanUp"]) && tgt == "pdf" && has("pdf"))
+        || asks_for_dvd_title(ctx, preset, formats);
+    if merges || saves || asks {
         return SliceAction::Hosted;
     }
     SliceAction::Cli
@@ -508,6 +616,11 @@ pub fn build_face(ctx: &Ctx, ids: &[String], formats: &[&Format], file_count: us
         let tgt = target(p);
         let sub_label = if !caption {
             String::new()
+        } else if is_copy(p) {
+            let moves = b(p, &["output", "moveInsteadOfCopy"]);
+            (ctx.t)(if moves { "presets.move_to_folder" } else { "presets.copy_to_folder" })
+        } else if tgt == SAME_AUDIO {
+            (ctx.t)("presets.same_as_audio")
         } else if tgt == SAME {
             formats.iter().take(2).map(|f| f.display.clone()).collect::<Vec<_>>().join("/")
         } else {
@@ -522,7 +635,9 @@ pub fn build_face(ctx: &Ctx, ids: &[String], formats: &[&Format], file_count: us
             reason: reason_text(ctx, &r),
             is_group: false,
             children: Vec::new(),
-            action: action_of(p, file_count),
+            action: action_of(ctx, p, formats, file_count),
+            full_name: display_name(ctx, p),
+            keep_caption: caption && is_copy(p),
         }
     };
     presets
@@ -549,13 +664,15 @@ pub fn build_face(ctx: &Ctx, ids: &[String], formats: &[&Format], file_count: us
             };
             Slice {
                 preset_id: s(p, "id").to_string(),
-                label: display_name(ctx, p),
+                label: suffixed_name(ctx, p, ".donut"),
                 sub_label: (ctx.fmt)("donut.group_caption", &[&children.len().to_string()]),
                 enabled,
                 reason,
                 is_group: true,
                 children,
                 action: SliceAction::Group,
+                full_name: display_name(ctx, p),
+                keep_caption: false,
             }
         })
         .collect()
@@ -563,16 +680,37 @@ pub fn build_face(ctx: &Ctx, ids: &[String], formats: &[&Format], file_count: us
 
 /// Both faces of the donut for these files.
 pub fn build_faces(ctx: &Ctx, files: &[PathBuf]) -> Faces {
-    let counted = without_companions(ctx.table, files);
-    let Some(profile) = select_profile(ctx, &counted) else { return Faces::default() };
-    // DetectFormats: known formats of the counted files, distinct, in order.
+    let (folders, plain): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| f.is_dir());
+    let main_files = without_companions(ctx.table, &plain);
+    // Folders and the files that count, in the order given.
+    let counted: Vec<PathBuf> = if folders.is_empty() {
+        main_files.clone()
+    } else {
+        let keep: HashSet<&PathBuf> = folders.iter().chain(&main_files).collect();
+        files.iter().filter(|f| keep.contains(f)).cloned().collect()
+    };
+    // Nothing but folders: the donut for folders, unless the user removed it.
+    let folders_only = !folders.is_empty() && folders.len() == counted.len();
+    let folders_profile = folders_only.then(|| ctx.profiles.iter().find(|p| s(p, "id") == "folders")).flatten();
+    let Some(profile) = folders_profile.or_else(|| select_profile(ctx, &counted)) else { return Faces::default() };
+    // DetectFormats: known formats of the counted files, distinct, in order; then the "folder" pseudo format.
+    let folder = Format {
+        id: "folder".to_string(),
+        display: (ctx.t)("format.folder"),
+        exts: Vec::new(),
+        category: "Archive".to_string(),
+        writable: true,
+    };
     let mut detected: Vec<&Format> = Vec::new();
-    for f in &counted {
+    for f in &main_files {
         if let Some(fmt) = ctx.table.detect(f) {
             if !detected.iter().any(|d| d.id == fmt.id) {
                 detected.push(fmt);
             }
         }
+    }
+    if !folders.is_empty() {
+        detected.push(&folder);
     }
     let front = str_list(profile, "presetIds");
     let back = str_list(profile, "backPresetIds");
@@ -608,7 +746,7 @@ mod tests {
             parse_targets("PNG converts to:\n  jpg, webp, pdf, docx, mp4, gif\nWith optional engines (x):\n  heic, epub\n"),
         );
         r.per_source.insert("pdf".into(), parse_targets("PDF converts to:\n  png, jpg, docx, txt\n"));
-        r.per_source.insert("mp4".into(), parse_targets("MP4 converts to:\n  webm, mp3, m4a, gif\n"));
+        r.per_source.insert("mp4".into(), parse_targets("MP4 converts to:\n  webm, mp3, m4a, mka, gif\n"));
         r.per_source.insert("mp3".into(), parse_targets("MP3 converts to:\n  m4a, wav\n"));
         r.per_source.insert(
             "jpg".into(),
@@ -887,7 +1025,7 @@ With optional engines (x):
     fn actions_by_preset() {
         let fx = fixture();
         let ctx = fx.ctx();
-        let action = |id: &str, n: usize| action_of(find_preset(&ctx, id).unwrap(), n);
+        let action = |id: &str, n: usize| action_of(&ctx, find_preset(&ctx, id).unwrap(), &[fmt_of("png")], n);
         assert_eq!(action("to-png", 3), SliceAction::Cli);
         assert_eq!(action("merge-pdf", 2), SliceAction::Hosted);
         assert_eq!(action("merge-videos", 2), SliceAction::Hosted);
@@ -900,10 +1038,190 @@ With optional engines (x):
         assert_eq!(action("extract", 1), SliceAction::Cli);
     }
 
+    /// A fixture of its own for one test: these presets on one profile that takes anything.
+    fn only(presets: &[&str]) -> Fixture {
+        let presets: Vec<Value> = presets.iter().map(|p| j(p)).collect();
+        let ids: Vec<Value> = presets.iter().map(|p| p["id"].clone()).collect();
+        let profile = serde_json::json!({"id":"any","nameKey":"profile.any","extensions":[],"isFallback":true,"presetIds":ids});
+        Fixture { presets, profiles: vec![profile], routes: routes() }
+    }
+
+    fn hosted_ids(fx: &Fixture, files: &[&str]) -> Vec<String> {
+        build_faces(&fx.ctx(), &paths(files))
+            .front
+            .into_iter()
+            .filter(|s| s.action == SliceAction::Hosted)
+            .map(|s| s.preset_id)
+            .collect()
+    }
+
+    #[test]
+    fn copy_to_folder_is_a_usable_hosted_slice_with_its_own_caption() {
+        let fx = only(&[
+            r#"{"id":"save","name":"Save","targetFormat":"copy-to-folder","kind":"CopyToFolder","output":{}}"#,
+            r#"{"id":"move","name":"Move","targetFormat":"copy-to-folder","kind":"CopyToFolder","output":{"moveInsteadOfCopy":true}}"#,
+        ]);
+        for files in [&["a.png"][..], &["a.unknownext"][..]] {
+            let face = build_faces(&fx.ctx(), &paths(files)).front;
+            assert!(face.iter().all(|s| s.enabled && !s.is_group && s.action == SliceAction::Hosted), "{face:?}");
+            assert_eq!(face[0].sub_label, "presets.copy_to_folder");
+            assert_eq!(face[1].sub_label, "presets.move_to_folder");
+            assert!(face.iter().all(|s| s.keep_caption));
+        }
+    }
+
+    #[test]
+    fn new_tools_are_usable_on_their_kinds_of_file() {
+        let fx = fixture();
+        let ctx = fx.ctx();
+        let to = |tool: &str, id: &str| {
+            let preset = j(&format!(r#"{{"id":"t-{tool}","targetFormat":"*","kind":"Tool","tool":"{tool}"}}"#));
+            availability(&ctx, &preset, &[fmt_of(id)]).map(|r| r.0)
+        };
+        for tool in ["annotate", "background", "upscale", "shift-dates"] {
+            assert_eq!(to(tool, "png"), None, "{tool}");
+            assert_eq!(to(tool, "mp3"), Some("error.images_only"), "{tool}");
+        }
+        assert_eq!(to("clean", "png"), None);
+        assert_eq!(to("clean", "pdf"), None);
+        assert_eq!(to("clean", "mp4"), Some("error.unsupported_source"));
+        for id in ["png", "pdf", "mp4", "mp3"] {
+            assert_eq!(to("metadata", id), None, "{id}");
+        }
+        assert_eq!(to("metadata", "docx"), Some("error.unsupported_source"));
+        assert_eq!(to("metadata", "mid"), Some("error.unsupported_source"));
+    }
+
+    #[test]
+    fn clip_takes_sounds_and_clean_scan_needs_a_picture() {
+        let fx = fixture();
+        let ctx = fx.ctx();
+        let clip = find_preset(&ctx, "tool-clip").unwrap();
+        assert_eq!(availability(&ctx, clip, &[fmt_of("mp3")]), None);
+        // MIDI is notes, not sound
+        assert_eq!(availability(&ctx, clip, &[fmt_of("mid")]).map(|r| r.0), Some("error.unsupported_source"));
+        let scan = j(r#"{"id":"scan","targetFormat":"*","kind":"Convert","image":{"cleanScan":"Grey"}}"#);
+        assert_eq!(availability(&ctx, &scan, &[fmt_of("mp3")]).map(|r| r.0), Some("error.images_only"));
+        let off = j(r#"{"id":"off","targetFormat":"*","kind":"Convert","image":{"cleanScan":"Off"}}"#);
+        assert_eq!(availability(&ctx, &off, &[fmt_of("mp3")]), None);
+    }
+
+    #[test]
+    fn presets_that_ask_first_go_to_the_hosted_filee() {
+        let fx = only(&[
+            r#"{"id":"compress","targetFormat":"*","kind":"Convert","askCompression":true}"#,
+            r#"{"id":"split","targetFormat":"pdf","kind":"Convert","pdf":{"askPageRange":true,"splitPages":true}}"#,
+            r#"{"id":"ringtone","targetFormat":"m4r","kind":"Convert","media":{"askRingtonePart":true}}"#,
+            r#"{"id":"iso","targetFormat":"iso","kind":"Convert","archive":{"askIsoVolumeLabel":true}}"#,
+            r#"{"id":"raw","targetFormat":"jpg","kind":"Convert","image":{"adjustEachRaw":true}}"#,
+            r#"{"id":"cleanup","targetFormat":"pdf","kind":"Convert","pdf":{"cleanUp":true}}"#,
+            r#"{"id":"mp4","targetFormat":"mp4","kind":"Convert","media":{}}"#,
+            r#"{"id":"srt","targetFormat":"srt","kind":"Convert","media":{}}"#,
+            r#"{"id":"dvd-done","targetFormat":"mp4","kind":"Convert","media":{"dvd":{"title":1}}}"#,
+            r#"{"id":"stack","targetFormat":"tiff","kind":"Convert","image":{"rasterBands":"Stack"}}"#,
+        ]);
+        // the compression level and a new ISO's label are asked whatever the files are
+        assert_eq!(hosted_ids(&fx, &["a.png"]), ["compress", "iso"]);
+        assert_eq!(hosted_ids(&fx, &["a.pdf"]), ["compress", "split", "iso", "cleanup"]);
+        assert_eq!(hosted_ids(&fx, &["a.wav"]), ["compress", "ringtone", "iso"]);
+        assert_eq!(hosted_ids(&fx, &["a.dng"]), ["compress", "iso", "raw"]);
+        // a disc image asks for its title on video, sound and subtitle targets
+        assert_eq!(hosted_ids(&fx, &["a.iso"]), ["compress", "ringtone", "iso", "mp4", "srt"]);
+        assert_eq!(hosted_ids(&fx, &["a.tif", "b.tif"]), ["compress", "iso", "stack"]);
+    }
+
+    #[test]
+    fn trashing_the_original_goes_to_the_hosted_filee() {
+        // the command line switches it off (Cli.cs:368)
+        let fx = only(&[
+            r#"{"id":"keep","targetFormat":"jpg","kind":"Convert","output":{"trashOriginalAfterConvert":false}}"#,
+            r#"{"id":"trash","targetFormat":"jpg","kind":"Convert","output":{"trashOriginalAfterConvert":true}}"#,
+        ]);
+        assert_eq!(hosted_ids(&fx, &["a.png"]), ["trash"]);
+    }
+
+    #[test]
+    fn caption_presets_work_on_video_and_audio_without_a_listed_route() {
+        let fx = fixture();
+        let ctx = fx.ctx();
+        let caption = j(r#"{"id":"caption-video","targetFormat":"srt","kind":"Convert","media":{"caption":true}}"#);
+        let to = |ids: &[&str]| {
+            let formats: Vec<&Format> = ids.iter().map(|i| fmt_of(i)).collect();
+            availability(&ctx, &caption, &formats).map(|r| r.0)
+        };
+        // `filee-cli formats mp3` lists no srt
+        assert_eq!(to(&["mp3"]), None);
+        assert_eq!(to(&["mp4"]), None);
+        // a disc is not transcribed
+        assert_eq!(to(&["iso"]), Some("error.unsupported_source"));
+        // no sound to transcribe: judged as an ordinary conversion
+        assert_eq!(to(&["png"]), Some("error.no_route"));
+    }
+
+    #[test]
+    fn same_as_audio_takes_videos_only() {
+        let fx = only(&[r#"{"id":"audio","targetFormat":"*audio","kind":"Convert"}"#]);
+        let face = |file: &str| build_faces(&fx.ctx(), &paths(&[file])).front.remove(0);
+        let video = face("a.mp4");
+        assert!(video.enabled, "{:?}", video.reason);
+        assert_eq!(video.sub_label, "presets.same_as_audio");
+        for other in ["a.mp3", "a.png"] {
+            assert_eq!(face(other).reason.as_deref(), Some("error.unsupported_source"), "{other}");
+        }
+    }
+
+    #[test]
+    fn short_names_win_and_groups_use_their_donut_name() {
+        let fx = only(&[
+            r#"{"id":"a","name":"A long name","shortName":" Short ","targetFormat":"png","kind":"Convert"}"#,
+            r#"{"id":"g","nameKey":"preset.group_x","targetFormat":"group","kind":"Group","subPresetIds":["a"]}"#,
+        ]);
+        let t = |k: &str| match k {
+            "preset.group_x.donut" => "X".to_string(),
+            "preset.group_x" => "X things".to_string(),
+            other => other.to_string(),
+        };
+        let ctx = Ctx { t: &t, ..fx.ctx() };
+        let face = build_faces(&ctx, &paths(&["a.jpg"])).front;
+        assert_eq!(face[0].label, "Short");
+        assert_eq!(face[0].full_name, "A long name");
+        assert_eq!(face[1].label, "X");
+        assert_eq!(face[1].children[0].label, "Short");
+    }
+
+    #[test]
+    fn folders_only_use_the_folders_profile() {
+        // any folder that exists will do
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut fx = only(&[
+            r#"{"id":"to-iso","targetFormat":"iso","kind":"Convert"}"#,
+            r#"{"id":"to-zip","targetFormat":"zip","kind":"Convert"}"#,
+            r#"{"id":"zip-all","targetFormat":"zip","kind":"Convert","archive":{"combineIntoOne":true}}"#,
+            r#"{"id":"to-jpg","targetFormat":"jpg","kind":"Convert"}"#,
+            r#"{"id":"copy","targetFormat":"copy-to-folder","kind":"CopyToFolder"}"#,
+            r#"{"id":"iso-all","targetFormat":"iso","kind":"Convert","archive":{"combineIntoOne":true}}"#,
+        ]);
+        fx.profiles.push(j(r#"{"id":"folders","nameKey":"profile.folders","extensions":[],"isFallback":false,
+            "presetIds":["to-iso","to-zip","zip-all","to-jpg","copy","iso-all"]}"#));
+        let faces = build_faces(&fx.ctx(), std::slice::from_ref(&dir));
+        assert_eq!(faces.profile_id, "folders");
+        let enabled: Vec<(&str, bool)> = faces.front.iter().map(|s| (s.preset_id.as_str(), s.enabled)).collect();
+        assert_eq!(
+            enabled,
+            [("to-iso", true), ("to-zip", true), ("zip-all", true), ("to-jpg", false), ("copy", true), ("iso-all", true)]
+        );
+        assert_eq!(faces.front[3].reason.as_deref(), Some("error.no_route"));
+        // A folder beside files is not "folders only"; presets that take no folder are judged by the files.
+        let mixed = build_faces(&fx.ctx(), &[dir, PathBuf::from(r"C:\in\a.png")]);
+        assert_eq!(mixed.profile_id, "any");
+        assert!(mixed.front.iter().all(|s| s.enabled), "{:?}", mixed.front);
+    }
+
     #[test]
     fn kind_reads_leniently() {
         assert_eq!(kind(&j(r#"{}"#)), "Convert");
         assert_eq!(kind(&j(r#"{"kind":"Tool"}"#)), "Tool");
+        assert_eq!(kind(&j(r#"{"kind":"CopyToFolder"}"#)), "Copy");
         assert_eq!(kind(&j(r#"{"kind":"Whatever"}"#)), "Group");
     }
 }

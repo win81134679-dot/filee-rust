@@ -30,8 +30,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "1.9"  # 2026-10-29: own version numbers; a PDF donut the user arranged gets no new groups
-# Before: 2.2.0-rust.9 PDF toolbox name, update notices; 8 PDF merge / split group; 7 installer is our fork of upstream's
+VERSION = "1.10"  # 2026-12-25: upstream 2.8.0 (from 2.2.0)
+# Before: 1.9 own version numbers, a PDF donut the user arranged gets no new groups; 2.2.0-rust.9 PDF toolbox name, update notices; 8 PDF merge / split group; 7 installer is our fork of upstream's
 # Avalonia Setup; 6 save-race crash fix and bug sweep; 5 self-update; 4 renamed to Filee Rust; 3 PDF Office group;
 # 2 empty-donut fix.
 UPSTREAM = ROOT / "upstream"
@@ -103,6 +103,17 @@ def ensure_patch() -> None:
     print("hosted.patch applied")
 
 
+def check_schema() -> None:
+    """shell/ only writes data files of the settings schema it knows: a new upstream schema has to be raised there."""
+    theirs = re.search(r"CurrentSchemaVersion = (\d+)",
+                       (UPSTREAM / "src/Filee.Core/Settings/AppSettings.cs").read_text(encoding="utf-8"))
+    ours = re.search(r"SCHEMA_VERSION: i64 = (\d+)", (SHELL / "src/core/store.rs").read_text(encoding="utf-8"))
+    if not theirs or not ours or theirs[1] != ours[1]:
+        raise Fail(f"settings schema: upstream {theirs and theirs[1]}, shell/src/core/store.rs {ours and ours[1]}; read "
+                   "upstream's SettingsMigrations for what changed, then raise SCHEMA_VERSION")
+    print(f"settings schema {ours[1]}")
+
+
 def download(url: str, target: Path) -> None:
     tmp = target.with_suffix(target.suffix + ".part")
     with urllib.request.urlopen(url, timeout=120) as r, tmp.open("wb") as f:
@@ -142,6 +153,11 @@ def portable_base(tag: str) -> Path:
             for p in inner[0].iterdir():
                 p.rename(extracted / p.name)
             inner[0].rmdir()
+    # Since 2.5 the official Portable carries this marker (PortableMode.MarkerName): with it Filee keeps its data in
+    # app\data, not in %APPDATA%\Filee, where filee-rust.exe and the user's own settings are. Taken off here, before
+    # step 4 runs this filee-cli (which would leave a data folder behind that then ships in the installer).
+    (extracted / "filee.portable").unlink(missing_ok=True)
+    shutil.rmtree(extracted / "data", ignore_errors=True)
     return extracted
 
 
@@ -180,10 +196,10 @@ def stage(tag: str, portable: Path, exe: Path, app_ver: str) -> None:
             (STAGE / "app" / name).unlink(missing_ok=True)
         else:
             raise Fail(f"{name} missing from the publish folder")
-    # The patched DLL must be the one that runs: same size class as the official one (fonts embedded).
+    # The patched DLL must carry the fonts (39 MB); ours is a little larger than the official one (embedded PDB).
     official = (portable / "Filee.dll").stat().st_size
     ours = (STAGE / "app" / "Filee.dll").stat().st_size
-    if abs(official - ours) > 1_000_000:
+    if ours < official - 5_000_000:
         raise Fail(f"patched Filee.dll is {ours:,} bytes, official {official:,}: fonts or resources missing?")
     shutil.copytree(UPSTREAM / "src" / "Filee.App" / "Assets" / "i18n", STAGE / "i18n")
     shutil.copy2(UPSTREAM / "src" / "Filee.App" / "Assets" / "Icons" / "filee.ico", STAGE / "filee.ico")
@@ -253,6 +269,9 @@ def local_path_leaks_file(path: Path) -> bool:
 
 def smoke(tag: str) -> None:
     cli = STAGE / "app" / "filee-cli.exe"
+    portable = [n for n in ("filee.portable", "data") if (STAGE / "app" / n).exists()]
+    if portable:
+        raise Fail(f"the stage has app\\{portable[0]} (portable mode): Filee would not use %APPDATA%\\Filee")
     version = run([str(cli), "version"], quiet=True).strip()
     if tag[1:] not in version:
         raise Fail(f"staged filee-cli says '{version}', expected {tag}")
@@ -298,6 +317,7 @@ def main() -> int:
         step("1 patch")
         tag = upstream_tag()
         ensure_patch()
+        check_schema()
         if not re.fullmatch(r"\d+\.\d+(\.\d+)?", args.version):
             raise Fail(f"--version {args.version!r} is not major.minor (1.10) or major.minor.patch")
         app_ver = args.version

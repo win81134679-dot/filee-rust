@@ -13,10 +13,10 @@
   "installer.engines.group": "線上安裝轉換引擎（Filee 官方下載器下載並驗證，不需系統管理員）。圖片、資料、2D 製圖（DXF／DWG）、PDF 已內建；有 Microsoft Office 且能轉時優先用它轉 Office 文件：",
   "installer.engine.libreoffice": "LibreOffice（開源 Office 套件：沒有可用的 Microsoft Office 時轉 Office 文件，也讀舊版與 ODF；約 422 MB）",
   "installer.engine.tesseract": "Tesseract（OCR 文字辨識，掃描檔轉可搜尋 PDF；約 50 MB）",
-  "installer.engine.pandoc": "Pandoc（Markdown 引擎：Markdown 與 Word、HTML、EPUB、LaTeX 互轉；約 42 MB）",
+  "installer.engine.pandoc": "Pandoc（Markdown 引擎：Markdown 與 Word、HTML、EPUB、LaTeX 互轉；約 43 MB）",
   "installer.engine.ghostscript": "Ghostscript（EPS／PS／舊版 AI 向量圖；約 19 MB）",
-  "installer.engine.ffmpeg": "FFmpeg（影片與音訊；約 99 MB）",
-  "installer.engine.calibre": "Calibre（電子書 EPUB／Kindle；約 226 MB）",
+  "installer.engine.ffmpeg": "FFmpeg（影片與音訊；約 104 MB）",
+  "installer.engine.calibre": "Calibre（電子書 EPUB／Kindle；約 296 MB）",
   "installer.original_filee": "這台電腦也裝了原版 Filee。兩者同時執行會各自偵測 Ctrl 拖曳、跳出兩個環形選單。\n\n建議安裝後到「設定 > 應用程式」解除安裝原版 Filee（設定與預設會保留，Filee Rust 共用同一份）。安裝程式會先請原版 Filee 結束。",
   "installer.progress.install": "正在安裝 Filee Rust",
   "installer.progress.update": "正在更新 Filee Rust",
@@ -43,5 +43,8 @@
   "installer.uninstall.done_title": "Filee Rust 已移除",
   "installer.uninstall.done": "這台電腦已沒有 Filee Rust。",
   "installer.uninstall.settings_kept": "你的設定會保留，再安裝 Filee Rust 時會回來。",
-  "installer.uninstall.not_installed": "{0} 沒有安裝 Filee Rust。"
+  "installer.uninstall.not_installed": "{0} 沒有安裝 Filee Rust。",
+  "installer.uninstall.run_without_admin": "{0} 的 Filee Rust 只安裝給一位使用者，所以不用系統管理員權限移除。請從「設定 > 應用程式」解除安裝，不要用「以系統管理員身分執行」。",
+  "installer.uninstall.still_running": "Filee Rust 還在執行而且無法關閉，所以檔案原封不動。請在每個已登入的帳號從系統匣圖示結束 Filee Rust，再解除安裝一次。",
+  "installer.uninstall.files_left": "{0} 裡有些檔案無法移除，所以 Filee Rust 仍保留在已安裝的應用程式清單中。可能是防護軟體擋住了。請重新開機後再解除安裝一次。"
 }

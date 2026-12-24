@@ -54,6 +54,8 @@ struct Donut {
     dropped: bool,
     drag_reached: bool,
     offers_files: bool,
+    /// The drag gesture asked for the back face (`face: "Back"`): applied when the files enter.
+    drag_back: bool,
     focused: bool,
     /// Window position (physical px) and DPI scale of the monitor it was placed on.
     origin: (i32, i32),
@@ -161,16 +163,16 @@ pub fn set_faces_provider(provider: FacesProvider) {
     with(|d| d.provider = Some(provider));
 }
 
-pub fn show_for_drag(x: i32, y: i32) {
-    with(|d| d.show_for_drag(x, y));
+pub fn show_for_drag(x: i32, y: i32, back: bool) {
+    with(|d| d.show_for_drag(x, y, back));
 }
 
 pub fn on_drag_gesture_ended() {
     with(|d| d.on_drag_gesture_ended());
 }
 
-pub fn show_for_files(x: i32, y: i32, files: Vec<PathBuf>) {
-    with(|d| d.show_for_files(x, y, files));
+pub fn show_for_files(x: i32, y: i32, files: Vec<PathBuf>, back: bool) {
+    with(|d| d.show_for_files(x, y, files, back));
 }
 
 pub fn flip() {
@@ -235,6 +237,7 @@ impl Donut {
             dropped: false,
             drag_reached: false,
             offers_files: false,
+            drag_back: false,
             focused: false,
             origin: (0, 0),
             scale: 1.0,
@@ -269,11 +272,12 @@ impl Donut {
     }
 
     /// Drag mode, files not known yet: an invisible window that still catches the drag (spec §2.2.A).
-    fn show_for_drag(&mut self, x: i32, y: i32) {
+    fn show_for_drag(&mut self, x: i32, y: i32, back: bool) {
         if !self.ready() {
             return;
         }
         self.reset_session();
+        self.drag_back = back;
         self.menu.reset_for_drag();
         self.menu.mode = Mode::Drag;
         self.place_and_show(x, y, false);
@@ -283,13 +287,16 @@ impl Donut {
     }
 
     /// Click mode: the files are known, the donut takes the keyboard and closes when it loses it (spec §3.3).
-    fn show_for_files(&mut self, x: i32, y: i32, files: Vec<PathBuf>) {
+    fn show_for_files(&mut self, x: i32, y: i32, files: Vec<PathBuf>, back: bool) {
         if !self.ready() || files.is_empty() {
             return;
         }
         self.reset_session();
         let faces = self.faces_for(&files);
         self.menu.load(faces, files, Mode::Click);
+        if back {
+            self.menu.open_back_face();
+        }
         self.menu.play_open();
         self.place_and_show(x, y, true);
         self.focus();
@@ -559,6 +566,9 @@ impl Donut {
         if !(self.menu.has_files() && same_files(&self.menu.files, &files)) {
             let faces = self.faces_for(&files);
             self.menu.load(faces, files, Mode::Drag);
+            if self.drag_back {
+                self.menu.open_back_face();
+            }
             self.menu.play_open();
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_EMPTY_DRAG);

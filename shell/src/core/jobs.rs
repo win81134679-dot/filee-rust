@@ -1,20 +1,23 @@
 //! Conversions through upstream's `filee-cli.exe convert … --preset <id>` (spec 02 §3).
 //!
 //! Progress: the CLI's human mode prints one line per finished file (`ok`/`skip`/`stop`/`fail`) and a final
-//! `Converted N of M file(s)[, K failed].`; its `--json` mode prints once, at the end. The human mode is the only
-//! progress there is, so it is what runs here; outputs and failures come from those lines.
+//! `Converted N of M file(s)[, K failed].`; its `--json` mode prints one document at the end. The human mode gives the
+//! progress, so it is what runs here; outputs and failures come from those lines. Presets that make one result run in
+//! JSON mode with `--quiet` (2.8.0 otherwise writes event lines to stderr); there a usage error is a JSON document on
+//! stdout (`{"error", "errorKey"}`).
 //! Every state change is an `AppEvent::Job`. When a job ends its per-file results wait in a side table for
 //! `history::record`, which needs more than `JobStatus` carries.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::core::{store, util};
+use crate::core::{hosted, store, util};
 use crate::events::{self, AppEvent};
 use crate::model::{JobState, JobStatus};
 use crate::ui::i18n;
@@ -22,6 +25,11 @@ use crate::{info, warn};
 
 /// Command lines stay below this many characters per CLI call (the OS limit is 32 767).
 const MAX_COMMAND_CHARS: usize = 28_000;
+
+/// What upstream's errors (`ArchiveSafety.PasswordNeeded`, not localized) say about an archive that only lacks its
+/// password. The ones no password opens (ALZ, EGG) end differently.
+const PASSWORD_NEEDED: [&str; 2] =
+    ["cannot unpack encrypted archives without its password.", "could not be unpacked: the password is wrong."];
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static RUNNING: Mutex<Vec<(u64, Arc<Handle>)>> = Mutex::new(Vec::new());
@@ -282,13 +290,7 @@ fn execute(id: u64, spec: &JobSpec) -> Outcome {
             break;
         }
         let mut cmd = util::hidden_command(&crate::paths::filee_cli());
-        cmd.arg("convert").args(&chunk).arg("--preset").arg(&spec.preset_id);
-        if json_mode {
-            cmd.arg("--json");
-        }
-        if let Some(out) = &spec.output_folder {
-            cmd.arg("-o").arg(out);
-        }
+        cmd.args(convert_args(&spec.preset_id, &chunk, spec.output_folder.as_deref(), json_mode));
         if let Some(dir) = &spec.data_dir {
             cmd.env("FILEE_DATA_DIR", dir);
         }
@@ -315,6 +317,7 @@ fn execute(id: u64, spec: &JobSpec) -> Outcome {
 
         let results_before = results.len();
         let mut saw_stats = false;
+        let mut chunk_error: Option<String> = None;
         if json_mode {
             // A merge writes one result for all files, which the human mode does not print: read the JSON at the end.
             let mut buf = Vec::new();
@@ -322,6 +325,7 @@ fn execute(id: u64, spec: &JobSpec) -> Outcome {
                 let _ = out.read_to_end(&mut buf);
             }
             let text = String::from_utf8_lossy(&buf);
+            chunk_error = parse_json_error(&text);
             for result in parse_json_results(&text).unwrap_or_default() {
                 match result.state {
                     FileState::Done | FileState::Skipped => status.done += 1,
@@ -380,7 +384,7 @@ fn execute(id: u64, spec: &JobSpec) -> Outcome {
         if !handle.cancelled.load(Ordering::SeqCst)
             && chunk_incomplete(chunk_exit, saw_stats || json_mode, results.len() > results_before)
         {
-            let why = unreported_reason(chunk_exit, &chunk_stderr);
+            let why = unreported_reason(chunk_exit, chunk_error.as_deref().unwrap_or(&chunk_stderr));
             for source in unreported_sources(&chunk, &results[results_before..]) {
                 status.failed += 1;
                 status.errors.push(format!("{}: {why}", source.display()));
@@ -444,7 +448,43 @@ fn execute(id: u64, spec: &JobSpec) -> Outcome {
         spec.preset_id, status.state, status.done, status.failed, exit_code
     );
     post(&status);
+    // The CLI has nobody to ask for a password; upstream's Filee does. Never from a test: it would open a window.
+    if !cancelled && !cfg!(test) {
+        let locked = locked_archives(spec, &results);
+        if !locked.is_empty() {
+            info!("Job {id}: {} archive(s) need a password; handing them to Filee", locked.len());
+            hosted::run(&spec.preset_id, &locked);
+        }
+    }
     Outcome { id, status, results }
+}
+
+/// The `convert` command line of one chunk.
+fn convert_args(preset_id: &str, files: &[PathBuf], output_folder: Option<&Path>, json_mode: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["convert".into()];
+    args.extend(files.iter().map(|f| f.clone().into_os_string()));
+    args.extend(["--preset".into(), OsString::from(preset_id)]);
+    if json_mode {
+        args.extend(["--json".into(), "--quiet".into()]);
+    }
+    if let Some(out) = output_folder {
+        args.extend(["-o".into(), out.as_os_str().to_os_string()]);
+    }
+    args
+}
+
+/// The failed archives a password window can still convert. None for watch folders (upstream asks nothing there) and
+/// for runs on a temporary data folder, whose preset the hosted Filee does not have.
+pub(crate) fn locked_archives(spec: &JobSpec, results: &[FileResult]) -> Vec<PathBuf> {
+    if spec.watch_rule_id.is_some() || spec.data_dir.is_some() {
+        return Vec::new();
+    }
+    results
+        .iter()
+        .filter(|r| r.state == FileState::Failed)
+        .filter(|r| r.error.as_deref().is_some_and(|e| PASSWORD_NEEDED.iter().any(|marker| e.contains(marker))))
+        .map(|r| r.source.clone())
+        .collect()
 }
 
 /// The preset of a job whose id is not in the library (a temporary copy in the job's own data folder).
@@ -491,6 +531,12 @@ pub fn parse_json_results(text: &str) -> Option<Vec<FileResult>> {
             })
             .collect(),
     )
+}
+
+/// The `error` of a `--json` run that stopped before converting anything (unknown preset, missing input …).
+pub fn parse_json_error(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    v.get("error")?.as_str().map(String::from)
 }
 
 /// Did the CLI end a chunk without finishing it? A non-zero (or missing) exit code says so. A clean exit does too
@@ -721,6 +767,51 @@ mod tests {
         assert!(makes_one_result(&p(r#"{"targetFormat":"zip","archive":{"combineIntoOne":true}}"#)));
         assert!(!makes_one_result(&p(r#"{"targetFormat":"png","pdf":{"mergeIntoSingle":true}}"#)));
         assert!(!makes_one_result(&p(r#"{"targetFormat":"jpg","image":{"joinIntoOne":false}}"#)));
+    }
+
+    #[test]
+    fn json_mode_is_also_quiet_so_stderr_has_no_events() {
+        let files = srcs(&[r"C:\in\a.png", r"C:\in\b.png"]);
+        let json = convert_args("merge-pdf", &files, Some(Path::new(r"C:\out")), true);
+        let json: Vec<&str> = json.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            json,
+            ["convert", r"C:\in\a.png", r"C:\in\b.png", "--preset", "merge-pdf", "--json", "--quiet", "-o", r"C:\out"]
+        );
+        // The human mode is the progress there is: never quiet.
+        let human = convert_args("to-png", &files, None, false);
+        assert!(!human.iter().any(|a| a == "--quiet" || a == "--json"));
+    }
+
+    #[test]
+    fn reads_the_error_document_of_json_mode() {
+        let text = "{\r\n  \"error\": \"not found: C:\\\\in\\\\x.png\",\r\n  \"errorKey\": \"cli.not_found\",\r\n  \"paths\": []\r\n}\r\n";
+        assert_eq!(parse_json_error(text).as_deref(), Some(r"not found: C:\in\x.png"));
+        assert_eq!(parse_json_error(r#"{"files":[]}"#), None);
+        assert_eq!(parse_json_error(""), None);
+    }
+
+    #[test]
+    fn archives_that_only_lack_a_password_go_to_the_hosted_filee() {
+        let failed = |path: &str, error: &str| FileResult {
+            source: PathBuf::from(path),
+            state: FileState::Failed,
+            outputs: Vec::new(),
+            error: Some(error.to_string()),
+        };
+        let results = vec![
+            failed(r"C:\in\a.7z", "The engine reported an error (a.7z is password-protected. Filee cannot unpack encrypted archives without its password.)"),
+            failed(r"C:\in\b.zip", "The engine reported an error (b.zip could not be unpacked: the password is wrong.)"),
+            // ALZ / EGG: no password opens these.
+            failed(r"C:\in\c.egg", "The engine reported an error (c.egg is password-protected. Filee cannot unpack encrypted archives.)"),
+            failed(r"C:\in\d.zip", "The engine reported an error (damaged)"),
+            result(r"C:\in\e.zip", FileState::Done),
+        ];
+        let spec = JobSpec { preset_id: "extract".into(), ..Default::default() };
+        assert_eq!(locked_archives(&spec, &results), srcs(&[r"C:\in\a.7z", r"C:\in\b.zip"]));
+        // A watch folder asks nothing: nobody may be at the computer.
+        let watched = JobSpec { watch_rule_id: Some("r1".into()), ..spec };
+        assert!(locked_archives(&watched, &results).is_empty());
     }
 
     #[test]

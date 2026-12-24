@@ -207,7 +207,8 @@ public sealed class Installer(SetupContext context, SetupPayload payload)
     /// <summary>
     /// Asks the original Filee (when installed), Filee Rust and Filee Lite to exit ("--quit": they save first), then
     /// ends whatever still runs from the install folder (the hosted app\Filee.exe, filee-cli, an engine), like Inno
-    /// Setup's CloseApplications did.
+    /// Setup's CloseApplications did. "--quit" never runs with Setup's rights (RunAsSignedInUser): the original Filee's
+    /// folder can come from this user's registry, and a chosen install folder may be theirs to change.
     /// </summary>
     private void CloseRunning(string folder, bool force)
     {
@@ -216,13 +217,13 @@ public sealed class Installer(SetupContext context, SetupPayload payload)
         {
             var exe = Path.Combine(original, SetupNames.OriginalFileeExe);
             if (File.Exists(exe))
-                Log.Info($"Original Filee --quit: exit code {System.RunAndWait(exe, "--quit", QuitTimeout)}");
+                Log.Info($"Original Filee --quit: exit code {System.RunAsSignedInUser(exe, "--quit", QuitTimeout)}");
         }
         foreach (var name in new[] { SetupNames.AppExe, SetupNames.LegacyExe })
         {
             var exe = Path.Combine(folder, name);
             if (File.Exists(exe))
-                Log.Info($"{name} --quit: exit code {System.RunAndWait(exe, "--quit", QuitTimeout)}");
+                Log.Info($"{name} --quit: exit code {System.RunAsSignedInUser(exe, "--quit", QuitTimeout)}");
         }
         var running = System.ProgramsIn(folder).ToList();
         if (running.Count == 0)

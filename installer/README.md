@@ -20,7 +20,21 @@
 | 更新說明投影片 | 有 | 拿掉（那是上游的更新說明） |
 | `/PORTABLE` | 有 | 拿掉 |
 | 解除安裝 | `Filee.exe --uninstall-cleanup`、可選刪設定 | `filee-rust.exe --quit`；刪程式檔、7-Zip、`engine-update.disabled`、Run 值、`HKCU\Software\Classes\*\shell\FileeLite`、捷徑、解除安裝項目；資料一律保留 |
+| 解除安裝做不完時 | 保留解除安裝項目 | 同上游：資料夾裡有程式結束不掉就在刪任何東西前停下；有檔案刪不掉也改不了名就保留解除安裝項目、`uninstall.json`、`uninstall.exe`，可以再解除一次 |
+| 提權時請別的程式結束 | 清理指令以登入使用者身分跑 | `--quit`（原版 Filee、舊的 Filee Rust）一律以登入使用者身分跑，做不到就不跑 |
+| 提權解除安裝認哪個資料夾 | `/DIR` 或自己所在的資料夾，有 `uninstall.json` 就算 | 有管理員權限時，還要登錄檔的 `InstallLocation` 就是它：所有使用者的項目（`HKLM`）；目前使用者的項目只在 UAC 關閉這類「本來就有權限」的情況才算，提權提示之後只認 `HKLM` |
+| 安裝資料夾使用者可寫（自訂 `D:\…`）時的解除安裝 | 提權參數不帶資料夾 | 帶 `/DIR=`，提權的那份從 `ElevatedCopy` 的副本執行也認得自己是第一階段 |
+| 提權的 Setup 無法以登入使用者身分啟動程式 | 改用管理員權限啟動 | 只記錄、不啟動；唯一例外是自更新而且沒有未提權的 Setup 在等（外殼原本就以管理員身分執行），外殼仍要開回來 |
+| 經由 junction 到達的資料夾 | 一律不刪 | 有管理員權限時不刪；沒有時照實際位置刪（目前使用者的安裝，設定檔或 Programs 搬到別的磁碟也照常清乾淨） |
 | 打包器 | `build/tools/make-setup.cs`（讀 `EngineDownloads`） | `tools/make-setup.cs`（引擎固定六個，不需 `Filee.Engines`） |
+
+## 從上游搬來的檔（升版時一起對）
+
+跟著 v2.8.0：`Platform/ElevatedCopy.cs`（Setup 在使用者可改的資料夾時，先複製到只有管理員能寫的 `%SystemRoot%\Temp` 子資料夾再要求管理員權限）、
+解除安裝的順序（`Program.cs`：先提權、提權後才做副本，副本等所有第一階段結束）、`Platform/NativeLibraries.cs`（Skia／HarfBuzz 內嵌在程式裡，啟動時寫到這次專用的資料夾再用完整路徑載入；
+提權時放 `%SystemRoot%\Temp`、只有系統管理員可改；軟體繪圖，不帶 ANGLE）、`Installation/LinkSafeDelete.cs`、
+`Installation/FileSwap.cs`、`Controls/DonutLogo.cs`、`Platform/NativeMethods.cs`（只取用得到的部分），
+`SystemUiFontCollection.cs` 用相對路徑連上游的。csproj 的 `EmbedSetupNatives`、`CheckSetupIsOneFile` 兩個 target 也是上游的。
 
 ## 命令列
 
@@ -33,5 +47,8 @@
 ```powershell
 python 工具\build_release.py                # 整個產品，步驟 8 發佈這個專案並打包
 python 工具\build_release.py --setup-only   # 只做步驟 8（沿用 build\stage）
-dotnet test installer\tests                 # 參數解析、選項、安裝／解除安裝的檔案與登錄結果（記憶體登錄檔，不啟動任何程式）
+dotnet test installer\tests                 # 參數解析、選項、安裝／解除安裝的檔案與登錄結果（記憶體登錄檔，不啟動 Filee；
+                                            # junction 測試會叫 cmd 的 mklink /J，視窗樣式測試不開視窗）
+                                            # ElevatedCopy 測試會在 %TEMP% 建權限受限的資料夾再清掉；用管理員身分跑時那幾個直接略過
+                                            # 上游換引擎版本、下載大小變了時 EngineSizeTests 會失敗：改 i18n 的大小
 ```

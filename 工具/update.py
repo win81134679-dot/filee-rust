@@ -13,7 +13,7 @@
 
 What it does for a new tag:
   1. git fetch the tag into upstream/ (sparse: src/, docs/, root files; no build scripts are checked out)
-  2. write docs/upstream-diffs/<old>_to_<new>.md: CHANGELOG lines, and every changed file sorted into
+  2. write docs/upstream-diffs/<old>_to_<new>.md (also when step 3 then stops on a conflict): CHANGELOG lines, and every changed file sorted into
      "shell must follow" (what shell/ ports: triggers, donut, toast, tray, theme, data schema, CLI output …),
      "patched files" (patches/hosted.patch touches them: conflicts show up here) and "follows by itself"
      (engines, tools, translations: they come with the rebuilt upstream, nothing to port)
@@ -168,8 +168,11 @@ def write_report(old: str, new: str) -> tuple[Path, int]:
     return report, len(shell)
 
 
+def fetch_tag(tag: str) -> None:
+    git("fetch", "--depth", "1", "--filter=blob:none", "origin", "tag", tag, "--no-tags")
+
+
 def move_to(new: str) -> None:
-    git("fetch", "--depth", "1", "--filter=blob:none", "origin", "tag", new, "--no-tags")
     # Our patch lives in the working tree: take it off, switch, put it back.
     if subprocess.run(["git", "-C", str(UPSTREAM), "apply", "--reverse", "--check", str(PATCH)],
                       capture_output=True).returncode == 0:
@@ -300,9 +303,11 @@ def main() -> int:
             return code
 
     print(f"{current} → {target}")
-    move_to(target)
+    fetch_tag(target)
+    # Before moving: a patch conflict stops move_to, and that is when the report is needed most.
     report, shell_changes = write_report(current, target)
-    print(f"差異報告：{report}")
+    print(f"差異報告：{report}", flush=True)
+    move_to(target)
     if args.no_build:
         print(f"--no-build：upstream/ 已在 {target}（補丁已套），未建置")
         return 2 if shell_changes else 0

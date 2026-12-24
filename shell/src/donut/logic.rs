@@ -39,11 +39,13 @@ pub struct Style {
     pub flip_key: Option<String>,
     pub flip_wheel: bool,
     pub motion: bool,
+    /// `donut.showCaptions`: the output format under the slices' names.
+    pub captions: bool,
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Style { outer: 150.0, hole_ratio: 0.42, opacity: 0.96, corner: 8.0, flip_key: Some("Tab".into()), flip_wheel: true, motion: true }
+        Style { outer: 150.0, hole_ratio: 0.42, opacity: 0.96, corner: 8.0, flip_key: Some("Tab".into()), flip_wheel: true, motion: true, captions: true }
     }
 }
 
@@ -71,6 +73,7 @@ impl Style {
             flip_key,
             flip_wheel: donut.get("flipWithWheel").and_then(|v| v.as_bool()).unwrap_or(true),
             motion: !palette.reduce_motion,
+            captions: donut.get("showCaptions").and_then(|v| v.as_bool()).unwrap_or(true),
         }
     }
 }
@@ -369,9 +372,24 @@ impl Menu {
         }
     }
 
-    /// The other face has something to flip to: at least one slice that is enabled.
+    /// The other face has something to flip to: at least one slice that is enabled. From the back the front can
+    /// always be flipped back to, even with every slice dimmed (it was already shown).
     pub fn can_flip(&self) -> bool {
-        self.other_face().iter().any(|s| s.enabled)
+        if self.back {
+            !self.other_face().is_empty()
+        } else {
+            self.other_face().iter().any(|s| s.enabled)
+        }
+    }
+
+    /// Right after `load`, for a gesture set to the back face: shows the back when it has a slice for these files,
+    /// else the front stays.
+    pub fn open_back_face(&mut self) {
+        if !self.back && self.can_flip() {
+            let back = self.other_face().to_vec();
+            self.back = true;
+            self.set_items(back);
+        }
     }
 
     /// The preset a hit would run: an enabled slice that isn't a group, or an enabled slice of a group's ring.
@@ -956,13 +974,15 @@ impl Menu {
             let ring_child = self.expanded.filter(|&g| g == a).zip(self.sub_hover).and_then(|(g, k)| self.children(g).get(k));
             hub.subtitle = if item.is_group {
                 match ring_child {
-                    Some(c) if c.enabled => i18n::format(verb, &[&format!("{} \u{b7} {}", item.label, c.label)]),
+                    Some(c) if c.enabled => {
+                        i18n::format(verb, &[&format!("{} \u{b7} {}", name_of(item), name_of(c))])
+                    }
                     Some(c) => c.reason.clone().unwrap_or_default(),
                     None if item.enabled => i18n::t("donut.pick_in_group"),
                     None => item.reason.clone().unwrap_or_default(),
                 }
             } else if item.enabled {
-                i18n::format(verb, &[&item.label])
+                i18n::format(verb, &[name_of(item)])
             } else {
                 item.reason.clone().unwrap_or_default()
             };
@@ -996,6 +1016,23 @@ impl Menu {
             _ => i18n::format("donut.files_mixed", &[&count]),
         })
     }
+}
+
+/// The slice may show a short name: the hint names the preset in full.
+fn name_of(slice: &Slice) -> &str {
+    if slice.full_name.is_empty() {
+        &slice.label
+    } else {
+        &slice.full_name
+    }
+}
+
+/// Whether a slice's short target text is drawn. With `donut.showCaptions` off it stays where it says what the slice
+/// does, or where another slice of the face has the same name and nothing else would tell them apart.
+pub fn shows_caption<'a>(captions: bool, item: &Slice, mut face: impl Iterator<Item = &'a Slice>) -> bool {
+    captions
+        || item.keep_caption
+        || face.any(|o| o.preset_id != item.preset_id && o.label.to_lowercase() == item.label.to_lowercase())
 }
 
 /// At most 12 slices a face; a group's ring at most 6, and never a group.
@@ -1401,6 +1438,60 @@ mod tests {
         assert!(m2.back);
         assert_eq!(m2.items.len(), 2);
         assert!(!m.flip());
+    }
+
+    #[test]
+    fn the_front_can_always_be_flipped_back_to() {
+        // every front slice is dimmed, the back has one that works: don't strand the user on the back (v2.8.0)
+        let mut m = menu(vec![slice("a", false), slice("b", false)], vec![slice("x", true)], Mode::Click);
+        assert!(m.flip());
+        run(&mut m, 1.0);
+        assert!(m.back);
+        assert!(m.can_flip());
+        assert!(m.flip());
+        assert!(!m.back);
+    }
+
+    #[test]
+    fn a_back_face_gesture_opens_the_back_only_when_it_has_something() {
+        let mut m = menu(six(), vec![slice("x", true)], Mode::Drag);
+        m.open_back_face();
+        assert!(m.back);
+        assert_eq!(m.items.len(), 1);
+        // nothing on the back works for these files: the front stays
+        let mut m = menu(six(), vec![slice("x", false)], Mode::Drag);
+        m.open_back_face();
+        assert!(!m.back);
+        assert_eq!(m.items.len(), 6);
+    }
+
+    #[test]
+    fn captions_can_be_turned_off_except_where_they_say_what_the_slice_does() {
+        let off = Style::from_settings(&Palette::default(), &serde_json::json!({"showCaptions": false}));
+        assert!(!off.captions);
+        assert!(Style::from_settings(&Palette::default(), &serde_json::Value::Null).captions);
+        let plain = slice("a", true);
+        let mut keeps = slice("b", true);
+        keeps.keep_caption = true;
+        let mut twin = slice("c", true);
+        twin.label = plain.label.clone();
+        let face = [plain.clone(), keeps.clone(), slice("d", true)];
+        assert!(shows_caption(true, &plain, face.iter()));
+        assert!(!shows_caption(false, &plain, face.iter()));
+        assert!(shows_caption(false, &keeps, face.iter()));
+        // two slices with one name: only the caption tells them apart
+        let face = [plain.clone(), twin.clone()];
+        assert!(shows_caption(false, &plain, face.iter()));
+        assert!(shows_caption(false, &twin, face.iter()));
+    }
+
+    #[test]
+    fn the_hint_names_a_slice_in_full() {
+        let mut short = slice("a", true);
+        short.full_name = "Convert to the long name".into();
+        let mut m = menu(vec![short, slice("b", true)], vec![], Mode::Click);
+        m.pointer_moved(at(&m, 0, 110.0));
+        assert_eq!(m.hub().subtitle, i18n::format("donut.click_to", &["Convert to the long name"]));
     }
 
     #[test]

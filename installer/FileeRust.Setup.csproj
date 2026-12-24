@@ -32,7 +32,9 @@
   <PropertyGroup Condition="'$(FileeSetupPublish)' == 'true'">
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- No native library is left for .NET to unpack at start (into %TEMP%\.net, a folder the user can change, which
+         it reuses): Setup carries Skia and HarfBuzz itself (EmbedSetupNatives below, Platform/NativeLibraries.cs). -->
+    <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <PublishTrimmed>true</PublishTrimmed>
     <TrimMode>full</TrimMode>
@@ -64,6 +66,8 @@
   <ItemGroup>
     <Compile Include="..\upstream\src\Filee.App\Services\SoftPalette.cs" Link="Shared\SoftPalette.cs" />
     <Compile Include="..\upstream\src\Filee.App\Services\AppLanguages.cs" Link="Shared\AppLanguages.cs" />
+    <!-- Windows' fonts with a letter matched only in the family asked for, so Han follows the UI language. -->
+    <Compile Include="..\upstream\src\Filee.App\SystemUiFontCollection.cs" Link="Shared\SystemUiFontCollection.cs" />
     <AvaloniaResource Include="..\upstream\src\Filee.App\Styles\Soft.axaml" Link="Styles\Soft.axaml" />
     <AvaloniaResource Include="..\upstream\src\Filee.App\Assets\Icons\filee.ico" Link="Assets\Icons\filee.ico" />
     <AvaloniaResource Include="..\upstream\src\Filee.App\Assets\Icons\filee.png" Link="Assets\Icons\filee.png" />
@@ -75,6 +79,32 @@
   <ItemGroup>
     <InternalsVisibleTo Include="FileeRust.Setup.Tests" />
   </ItemGroup>
+
+  <!--
+    The publish keeps Setup one file without .NET's own unpacking of native libraries: Skia and HarfBuzz go into
+    Filee.Setup.dll as resources, which NativeLibraries writes into a folder of its own and loads by full path. They
+    leave the publish and its deps.json, so .NET neither unpacks nor looks for them. ANGLE (av_libglesv2.dll) is left
+    out: Setup draws in software (Program.BuildAvaloniaApp).
+  -->
+  <Target Name="EmbedSetupNatives" AfterTargets="ResolvePackageAssets" Condition="'$(FileeSetupPublish)' == 'true'">
+    <ItemGroup>
+      <_SetupNative Include="@(NativeCopyLocalItems)" Condition="'%(Filename)%(Extension)' == 'libSkiaSharp.dll' or '%(Filename)%(Extension)' == 'libHarfBuzzSharp.dll'" />
+      <EmbeddedResource Include="@(_SetupNative)" LogicalName="native.%(Filename)%(Extension)" WithCulture="false" Type="Non-Resx" />
+      <NativeCopyLocalItems Condition="'%(Filename)%(Extension)' == 'libSkiaSharp.dll' or '%(Filename)%(Extension)' == 'libHarfBuzzSharp.dll' or '%(Filename)%(Extension)' == 'av_libglesv2.dll'">
+        <CopyToPublishDirectory>false</CopyToPublishDirectory>
+      </NativeCopyLocalItems>
+    </ItemGroup>
+    <Error Condition="'@(_SetupNative->Count())' != '2'" Text="Expected libSkiaSharp.dll and libHarfBuzzSharp.dll among the native libraries, found: @(_SetupNative->'%(Filename)%(Extension)')" />
+  </Target>
+
+  <!-- A library that doesn't go into the single file lands next to Setup.exe, and only the exe is packed
+       (tools/make-setup.cs): a new native library has to be carried like Skia above. -->
+  <Target Name="CheckSetupIsOneFile" AfterTargets="Publish" Condition="'$(FileeSetupPublish)' == 'true'">
+    <ItemGroup>
+      <_SetupLeftOut Include="$(PublishDir)*.dll" />
+    </ItemGroup>
+    <Error Condition="'@(_SetupLeftOut)' != ''" Text="Setup must publish as one file; next to it: @(_SetupLeftOut->'%(Filename)%(Extension)')" />
+  </Target>
 
   <ItemGroup>
     <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">

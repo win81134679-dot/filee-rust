@@ -54,7 +54,7 @@ Rust 外殼內部的模組：
 flowchart LR
     input["input/<br/>全域 hook・手勢狀態機<br/>Explorer 選取"] --> main["main.rs<br/>訊息迴圈與事件"]
     main --> donut["donut/<br/>環形選單（Direct2D）<br/>OLE 拖放・彈簧動畫"]
-    main --> ui["ui/<br/>通知・系統匣<br/>主題・17 種語言"]
+    main --> ui["ui/<br/>通知・系統匣<br/>主題・24 種語言"]
     donut -- 選了格式 --> core
     main --> core["core/<br/>store・profiles・jobs・hosted<br/>watch・history・integration<br/>engine_update"]
     core --> cli["filee-cli.exe"]
@@ -87,7 +87,7 @@ flowchart LR
 | 自動轉換資料夾 | 檔案放進指定資料夾、穩定 2 秒後自動轉，原檔可搬到 originals，規則跟上游相同 |
 | 轉換紀錄 | 寫進上游的 `history.json`，上游首頁看得到，也能復原 |
 | 系統匣 | 左鍵開設定；右鍵開啟、暫停、結束 |
-| 主題與語言 | 跟上游同一套主題設定與 17 種語言 |
+| 主題與語言 | 跟上游同一套主題設定與 24 種語言 |
 | 300 DPI | 任何轉成圖片的預設一律 300 DPI（PDF／文件頁面轉圖片的解析度與檔案標記） |
 | PDF 轉 Office | PDF 選單的「轉成 Office」群組：DOCX、XLSX、PPTX（取代只在多選時有用的「合併 PDF」，只改一次，之後照你的設定） |
 | PDF 工具箱 | PDF 選單的「PDF 工具箱」群組：合併、拆分、頁面編輯、加入 PDF、壓縮（取代原本單獨一格的「拆分 PDF」，只改一次） |

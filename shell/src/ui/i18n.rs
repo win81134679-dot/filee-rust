@@ -7,9 +7,11 @@ use std::sync::RwLock;
 use windows::core::PWSTR;
 use windows::Win32::Globalization::{GetUserDefaultLocaleName, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
-/// The 17 languages upstream ships, in the order of its language menu.
-pub const LANGUAGES: [&str; 17] =
-    ["en", "de", "tr", "es", "ja", "ko", "zh-CN", "zh-TW", "pl", "hi", "ru", "ar", "pt-PT", "pt-BR", "fr", "ne", "th"];
+/// The 24 languages upstream ships, in the order of its language menu.
+pub const LANGUAGES: [&str; 24] = [
+    "en", "de", "tr", "es", "ja", "ko", "zh-CN", "zh-TW", "pl", "hi", "ru", "ar", "fa", "pt-PT", "pt-BR", "fr", "ne",
+    "th", "it", "id", "vi", "bn-BD", "mn", "uk",
+];
 
 struct State {
     lang: String,
@@ -124,8 +126,21 @@ pub fn is_traditional_chinese(name: &str) -> bool {
 pub fn map_os_language(name: &str) -> &'static str {
     let n = name.trim().to_ascii_lowercase();
     let exact_or_dash = |code: &str| n == code || n.starts_with(&format!("{code}-"));
-    if exact_or_dash("de") {
+    // Mongolian in Cyrillic; the traditional script (`mn-Mong`) keeps the fallback. Upstream has no `bn` rule.
+    if exact_or_dash("mn") && !n.contains("mong") {
+        "mn"
+    } else if exact_or_dash("de") {
         "de"
+    } else if exact_or_dash("it") {
+        "it"
+    } else if exact_or_dash("id") {
+        "id"
+    } else if exact_or_dash("vi") {
+        "vi"
+    } else if exact_or_dash("fa") {
+        "fa"
+    } else if exact_or_dash("uk") {
+        "uk"
     } else if n.starts_with("pt") {
         if n == "ptbr" || n.ends_with("-br") {
             "pt-BR"
@@ -245,6 +260,22 @@ mod tests {
         assert_eq!(resolve_language("auto", "de-AT"), "de");
         assert_eq!(resolve_language("auto", "sv-SE"), "en");
         assert_eq!(resolve_language("auto", ""), "en");
+    }
+
+    #[test]
+    fn the_languages_of_filee_2_8() {
+        assert_eq!(LANGUAGES.len(), 24);
+        for (os, code) in [("it-IT", "it"), ("it", "it"), ("id-ID", "id"), ("vi-VN", "vi"), ("fa-IR", "fa"), ("uk-UA", "uk"),
+                           ("mn-MN", "mn"), ("mn-Cyrl-MN", "mn"), ("mn", "mn")] {
+            assert_eq!(resolve_language("auto", os), code, "{os}");
+        }
+        // Traditional Mongolian script reads differently; codes that only share the first letters are not these.
+        for os in ["mn-Mong-CN", "itl", "idu", "vin", "fan"] {
+            assert_eq!(resolve_language("auto", os), "en", "{os}");
+        }
+        // Upstream has no automatic rule for Bengali: only the setting picks it.
+        assert_eq!(resolve_language("auto", "bn-BD"), "en");
+        assert_eq!(resolve_language("bn-bd", "en-US"), "bn-BD");
     }
 
     #[test]

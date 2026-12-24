@@ -1,9 +1,19 @@
 diff --git a/src/Filee.App/App.axaml.cs b/src/Filee.App/App.axaml.cs
-index 6888738..c9706d8 100644
+index e67edbf..750e1e3 100644
 --- a/src/Filee.App/App.axaml.cs
 +++ b/src/Filee.App/App.axaml.cs
-@@ -120,8 +120,10 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
-                 _selectionPending = false;
+@@ -91,7 +91,8 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
+ 
+         var loc = AppHost.Get<LocalizationService>();
+         loc.Attach(this);
+-        if (AppHost.Get<SystemIntegrationService>().SyncFromSystem(store.Settings))
++        if (!Program.Options.Hosted // Filee Rust: a hosted Filee must not take over the installed original's Run value
++            && AppHost.Get<SystemIntegrationService>().SyncFromSystem(store.Settings))
+             store.SaveSettings();
+         ApplySettings(store.Settings);
+         // Window zoom: set once here, not with the other settings, since the zoom saves itself (UiZoom) without
+@@ -193,8 +194,10 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
+                 radial.ShowForConnect(e.X, e.Y);
              }
          };
 -        triggers.Start();
@@ -15,7 +25,7 @@ index 6888738..c9706d8 100644
          // Which way the transparent windows (donut, toast) are drawn, for reports of one that isn't see-through (#269).
          if (OperatingSystem.IsWindows())
          {
-@@ -145,10 +147,14 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
+@@ -220,11 +223,15 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
  
          store.SettingsChanged += (_, _) => ApplySettings(store.Settings);
  
@@ -24,6 +34,7 @@ index 6888738..c9706d8 100644
 +            AppHost.Get<TrayService>().Create(this);
          AppHost.Get<WindowService>().EnsureToast();
          AppHost.Get<ConversionService>().FeedbackDue += (_, _) => AppHost.Get<WindowService>().ShowFeedbackNotice();
+         AppHost.Get<ConversionService>().AskArchivePassword = AppHost.Get<WindowService>().AskArchivePasswordAsync;
 -        AppHost.Get<WatchFolderService>().Start();
 +        if (!hosted)
 +            AppHost.Get<WatchFolderService>().Start();
@@ -32,19 +43,19 @@ index 6888738..c9706d8 100644
          // Originals of files from a browser that a crash kept from being deleted ("Save only the converted file").
          _ = Task.Run(() => Filee.Core.Web.WebDrop.DeleteStale(Filee.Core.Web.WebDrop.DefaultWorkRoot, TimeSpan.FromDays(1)));
          // Likewise the work folders of conversions that never got to clean up after themselves.
-@@ -195,7 +201,8 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
+@@ -279,7 +286,8 @@ private void Start(IClassicDesktopStyleApplicationLifetime desktop)
                              log.LogWarning("Could not restore the macOS Dock visibility policy after reopening Filee");
                      });
              };
 -        WatchForUpdates(store);
 +        if (!hosted)
 +            WatchForUpdates(store);
-         // Filee runs as administrator while Explorer doesn't (an installer started "as administrator" started it):
-         // say so once, next to the tray, and on the Home page for as long as it lasts.
-         if (AppHost.Get<ElevationService>().ShellCannotReachFilee)
-@@ -288,7 +295,35 @@ private static void ApplySettings(AppSettings settings)
-             AppHost.Get<ConverterCatalog>().Refresh();
-             AppHost.Get<EngineDownloadService>().RefreshStatus();
+         // Started to the tray (at sign-in): no job or window would ask for a trim, however long Filee waits there (#957).
+         if (AppHost.Get<WindowService>().Main is null)
+             AppHost.Get<MemoryTrimmer>().Request();
+@@ -520,7 +528,35 @@ private static void ApplySettings(AppSettings settings)
+                 Dispatcher.UIThread.Post(() => AppHost.Get<ConverterCatalog>().Refresh());
+             });
          }
 -        AppHost.Get<SystemIntegrationService>().Apply(settings);
 +        if (!Program.Options.Hosted)
@@ -79,7 +90,7 @@ index 6888738..c9706d8 100644
      }
  
      private void HandleCommandLine(CommandLine options, bool firstLaunch = false, bool forwarded = false)
-@@ -306,6 +341,13 @@ private void HandleCommandLine(CommandLine options, bool firstLaunch = false, bo
+@@ -538,6 +574,13 @@ private void HandleCommandLine(CommandLine options, bool firstLaunch = false, bo
          }
          // The Windows 11 Explorer menu hands over huge selections in a temp file; its paths are in ConvertFiles now.
          options.DeleteListFile();
@@ -92,36 +103,36 @@ index 6888738..c9706d8 100644
 +        }
          if (options.ConvertFiles.Count > 0)
          {
-             // Explorer may start one process per selected file: collect them for a moment, then open once.
+             // Explorer may start one process per selected file: the first one brings the selection, or (when it can't
 diff --git a/src/Filee.App/Assets/i18n/en.json b/src/Filee.App/Assets/i18n/en.json
-index 5d09bbf..6e0e5ab 100644
+index 518a557..2744ade 100644
 --- a/src/Filee.App/Assets/i18n/en.json
 +++ b/src/Filee.App/Assets/i18n/en.json
-@@ -217,6 +217,7 @@
-   "engine.vision.description": "Recognizes the text of scans and pictures with macOS's own text recognition (OCR): searchable PDF, DOCX, TXT. Nothing to download.",
-   "engine.calibre.description": "Rare e-book formats (LIT, LRF, CHM, PDB, RB…) and Kindle output (MOBI, AZW3).\nAbove the HWPX writer, it also makes the PDFs of e-books (much faster for long books).",
+@@ -434,6 +434,7 @@
    "engine.libreoffice.description": "Reads older and less common formats: DOC, PPT, Pages, Keynote, Numbers, WordPerfect, ClarisWorks, Publisher, Visio…\nAlso saves as DOC, XLS, PPT, ODT, ODP, OpenDocument templates and EMF.",
+   "engine.translator.description": "Translates documents and e-books locally using offline Ollama models.\nAlso translates SRT and WebVTT subtitles: only the cue text is sent to the model, cue numbers and timestamps are kept.",
+   "engine.exiftool.description": "Reads every metadata field of pictures, PDFs, video and sound, and edits them in most kinds of file without touching the file's content.\nUsed by the Metadata tool; without it the fields are shown read-only.\nWith Keep metadata (EXIF) on, also copies a camera RAW photo's EXIF into the JPG, PNG, WebP, AVIF, JPEG XL and HEIC pictures converted from it.",
 +  "engine.msoffice.description": "Converts Word, Excel and PowerPoint files (DOCX, DOC, RTF, ODT, XLSX, XLS, CSV, PPTX, PPT, ODP) to PDF and between their formats with the Microsoft Office installed on this PC. Used first when it converted a test file here; anything it cannot convert goes to LibreOffice.",
  
    "profile.images": "Images",
    "profile.pdf": "PDF",
 diff --git a/src/Filee.App/Assets/i18n/zh-TW.json b/src/Filee.App/Assets/i18n/zh-TW.json
-index 5d55510..5450c8b 100644
+index c6b251a..861be2e 100644
 --- a/src/Filee.App/Assets/i18n/zh-TW.json
 +++ b/src/Filee.App/Assets/i18n/zh-TW.json
-@@ -217,6 +217,7 @@
-   "engine.vision.description": "使用 macOS 內建的文字辨識來辨識掃描檔和圖片中的文字（OCR）：可搜尋的 PDF、DOCX、TXT。不需要下載。",
-   "engine.calibre.description": "少見的電子書格式（LIT、LRF、CHM、PDB、RB…）以及 Kindle 輸出（MOBI、AZW3）。\n排在 HWPX writer 之上時，也由它把電子書轉為 PDF（長書快得多）。",
+@@ -434,6 +434,7 @@
    "engine.libreoffice.description": "讀取較舊或少見的格式，如 DOC、PPT、Pages、Keynote、Numbers、WordPerfect、ClarisWorks、Publisher、Visio。\n也能儲存為 DOC、XLS、PPT、ODT、ODP、OpenDocument 範本或 EMF。",
+   "engine.translator.description": "使用離線 Ollama 模型在本地翻譯文件與電子書。\n也能翻譯 SRT 和 WebVTT 字幕：只將字幕文字傳送給模型，字幕序號和時間軸保持不變。",
+   "engine.exiftool.description": "讀取圖片、PDF、影片和音訊的所有中繼資料欄位，並在大多數類型的檔案中編輯它們，不更動檔案內容。\n供「中繼資料」工具使用；沒有它時，欄位只能檢視。\n開啟「保留中繼資料 (EXIF)」時，也會把相機 RAW 照片的 EXIF 複製到由它轉換出的 JPG、PNG、WebP、AVIF、JPEG XL 和 HEIC 圖片中。",
 +  "engine.msoffice.description": "用這台電腦裝的 Microsoft Office 把 Word、Excel、PowerPoint 檔（DOCX、DOC、RTF、ODT、XLSX、XLS、CSV、PPTX、PPT、ODP）轉成 PDF 或彼此互轉。在這台實際試轉成功才會優先使用；它轉不了的檔改由 LibreOffice 轉。",
  
    "profile.images": "圖片",
    "profile.pdf": "PDF",
 diff --git a/src/Filee.App/Program.cs b/src/Filee.App/Program.cs
-index 50e1fde..bac3274 100644
+index b42e926..85dd1e4 100644
 --- a/src/Filee.App/Program.cs
 +++ b/src/Filee.App/Program.cs
-@@ -11,6 +11,7 @@
+@@ -12,6 +12,7 @@
  using Avalonia.Controls;
  using Avalonia.Media;
  using Filee.App.Services;
@@ -129,10 +140,16 @@ index 50e1fde..bac3274 100644
  using Filee.Core.Platform;
  using Filee.Core.Settings;
  using Microsoft.Extensions.Logging;
-@@ -51,6 +52,12 @@ public static int Main(string[] args)
+@@ -77,6 +78,18 @@ public static int Main(string[] args)
          PreloadedStore = null;
          Log = StartupDiagnostics.CreateEarlyLogger(Path.Combine(UserDataStore.DefaultDirectory, "logs"), out var earlyStoreLogger);
          StartupDiagnostics.LogUnhandledExceptions(Log);
++        if (Options.Hosted && (Options.UpdateEngines is not null || Options.SeedData || Options.SelfUpdate))
++            // Filee Rust: filee-rust.exe reads these lines as UTF-8; the console code page would garble a path with
++            // Chinese in it (a user name), and an update that was ready would never be seen.
++            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
++        if (Options.Hosted && (Options.UpdateEngines is not null || Options.SelfUpdate)) // Filee Rust: these end before the app sets it
++            FileeRustProxy.Use(Log);
 +        if (Options.Hosted && Options.UpdateEngines is { } updateEngines) // Filee Rust: weekly, no window and no lock
 +            return FileeRustEngineUpdate.Run(updateEngines, Log);
 +        if (Options.Hosted && Options.SeedData) // Filee Rust: first run on a new computer, no window and no lock
@@ -142,10 +159,31 @@ index 50e1fde..bac3274 100644
          Elevation = Filee.Platform.Windows.Elevation.Probe();
          var startup = StartupDiagnostics.Describe(UpdateService.CurrentVersion, Environment.ProcessPath,
              StartupDiagnostics.InstallKind(UpdateService.IsInstalled, UpdateService.IsReleaseBuild), Elevation,
-@@ -307,3 +314,415 @@ public static AppBuilder BuildAvaloniaApp()
- internal sealed class FileeFontCollection() : Avalonia.Media.Fonts.EmbeddedFontCollection(
-     new Uri("fonts:Filee", UriKind.Absolute),
-     new Uri("avares://Filee/Assets/Fonts", UriKind.Absolute));
+@@ -339,3 +352,436 @@ public static AppBuilder BuildAvaloniaApp()
+     internal static bool LinuxDrawsInSoftware => OperatingSystem.IsLinux()
+         && WindowsRendering.Normalize(Environment.GetEnvironmentVariable(WindowsRendering.Variable)) == "software";
+ }
++
++/// <summary>Filee Rust: downloads of the windowless runs go through the proxy in Settings too (only read, never saved).</summary>
++internal static class FileeRustProxy
++{
++    public static void Use(ILogger log)
++    {
++        try
++        {
++            var path = Path.Combine(UserDataStore.DefaultDirectory, "settings.json");
++            if (!File.Exists(path))
++                return;
++            using var settings = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(path));
++            if (settings.RootElement.TryGetProperty("proxy", out var value) && value.GetString() is { Length: > 0 } proxy)
++                Filee.Core.Web.ProxySetting.Use(() => proxy);
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
++        {
++            log.LogWarning(ex, "Filee Rust could not read the proxy setting");
++        }
++    }
++}
 +
 +/// <summary>
 +/// Filee Rust: upstream keeps its built-in library in memory until something is saved, so on a computer where Filee
@@ -559,15 +597,15 @@ index 50e1fde..bac3274 100644
 +    }
 +}
 diff --git a/src/Filee.App/Services/CommandLine.cs b/src/Filee.App/Services/CommandLine.cs
-index eb17faa..e6eb157 100644
+index d0324e4..dc7ba47 100644
 --- a/src/Filee.App/Services/CommandLine.cs
 +++ b/src/Filee.App/Services/CommandLine.cs
-@@ -41,8 +41,23 @@ public sealed record CommandLine(
-     bool? ContextMenu = null,
+@@ -48,8 +48,23 @@ public sealed record CommandLine(
      string? Language = null,
      bool WhatsNew = false,
--    string? UpdatedFrom = null)
-+    string? UpdatedFrom = null,
+     string? UpdatedFrom = null,
+-    bool Clean = false)
++    bool Clean = false,
 +    bool Hosted = false,
 +    string? RunPreset = null,
 +    IReadOnlyList<string>? UpdateEngines = null,
@@ -587,9 +625,9 @@ index eb17faa..e6eb157 100644
      /// <summary>File name prefix of list files written by FileeExplorerMenu.dll (LIST_PREFIX there) into %TEMP%.</summary>
      public const string ListFilePrefix = "Filee-convert-";
  
-@@ -62,6 +77,11 @@ public static CommandLine Parse(IReadOnlyList<string> args)
-         string? language = null;
+@@ -70,6 +85,11 @@ public static CommandLine Parse(IReadOnlyList<string> args)
          var whatsNew = false;
+         var clean = false;
          string? updatedFrom = null;
 +        var hosted = false;
 +        string? runPreset = null;
@@ -599,7 +637,7 @@ index eb17faa..e6eb157 100644
  
          foreach (var arg in args)
          {
-@@ -110,6 +130,23 @@ public static CommandLine Parse(IReadOnlyList<string> args)
+@@ -122,6 +142,23 @@ public static CommandLine Parse(IReadOnlyList<string> args)
                  case "--convert-list":
                      expectList = true;
                      break;
@@ -623,33 +661,125 @@ index eb17faa..e6eb157 100644
                  default:
                      // Ignore anything unknown that isn't a file (e.g. options of a newer version).
                      if (collecting && !arg.StartsWith("--", StringComparison.Ordinal) && Exists(arg))
-@@ -117,7 +154,8 @@ public static CommandLine Parse(IReadOnlyList<string> args)
+@@ -129,7 +166,8 @@ public static CommandLine Parse(IReadOnlyList<string> args)
                      break;
              }
          }
--        return new CommandLine(background, settings, files, listFile, quit, cleanup, engines, startWithWindows, contextMenu, language, whatsNew, updatedFrom);
+-        return new CommandLine(background, settings, files, listFile, quit, cleanup, engines, startWithWindows, contextMenu, language, whatsNew, updatedFrom, clean);
 +        return new CommandLine(background, settings, files, listFile, quit, cleanup, engines, startWithWindows, contextMenu, language, whatsNew, updatedFrom,
-+            hosted, runPreset, updateEngines, seedData, selfUpdate);
++            clean, hosted, runPreset, updateEngines, seedData, selfUpdate);
      }
  
      /// <summary>"--Name=Value" → ("--name", "Value"); "--name" → ("--name", null).</summary>
 diff --git a/src/Filee.App/Services/RadialController.cs b/src/Filee.App/Services/RadialController.cs
-index 943831e..9a1b705 100644
+index f0b3a23..88f6ecf 100644
 --- a/src/Filee.App/Services/RadialController.cs
 +++ b/src/Filee.App/Services/RadialController.cs
-@@ -367,6 +367,55 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
-         ShowProgress(job);
+@@ -443,6 +443,12 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+             return;
+         }
+ 
++        Dispatch(preset, sources, web);
++    }
++
++    /// <summary>What a drop on <paramref name="preset"/>'s slice does (Filee Rust: also a hosted run, with no donut window).</summary>
++    private void Dispatch(Preset preset, IReadOnlyList<string> sources, WebDrop? web)
++    {
+         if (preset.IsTool && !preset.IsCopyToFolder)
+         {
+             log.LogInformation("Opening {Preset} for {Count} file(s)", preset.Id, sources.Count);
+@@ -461,7 +467,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+         {
+             KeepKeyboard(); // for the order window
+             Close(animate: false);
+-            _ = MergeInOrderAsync(sources, preset.Clone(), web, _toClipboard, _keepOrder);
++            _ = Pending(MergeInOrderAsync(sources, preset.Clone(), web, _toClipboard, _keepOrder));
+             return;
+         }
+ 
+@@ -469,7 +475,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+         {
+             KeepKeyboard();
+             Close(animate: false);
+-            _ = AskIsoLabelsThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
++            _ = Pending(AskIsoLabelsThenConvertAsync(sources, preset, web, _toClipboard, _onJob));
+             return;
+         }
+ 
+@@ -480,7 +486,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+             KeepKeyboard(); // for the pages window
+             var near = _window?.Position;
+             Close(animate: false);
+-            _ = AskPagesThenConvertAsync(sources, preset, web, _toClipboard, _onJob, near);
++            _ = Pending(AskPagesThenConvertAsync(sources, preset, web, _toClipboard, _onJob, near));
+             return;
+         }
+ 
+@@ -490,7 +496,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+         {
+             KeepKeyboard(); // for the title window
+             Close(animate: false);
+-            _ = AskDvdThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
++            _ = Pending(AskDvdThenConvertAsync(sources, preset, web, _toClipboard, _onJob));
+             return;
+         }
+ 
+@@ -501,7 +507,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+             KeepKeyboard(); // for the compression window
+             var near = _window?.Position;
+             Close(animate: false);
+-            _ = AskCompressionThenConvertAsync(sources, preset, web, _toClipboard, _onJob, near);
++            _ = Pending(AskCompressionThenConvertAsync(sources, preset, web, _toClipboard, _onJob, near));
+             return;
+         }
+ 
+@@ -527,7 +533,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+             KeepKeyboard(); // for the window
+             var near = _window?.Position;
+             Close(animate: false);
+-            _ = DevelopRawThenConvertAsync(sources, preset, _toClipboard, _onJob, near);
++            _ = Pending(DevelopRawThenConvertAsync(sources, preset, _toClipboard, _onJob, near));
+             return;
+         }
+ 
+@@ -537,7 +543,7 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+         {
+             KeepKeyboard(); // for the question
+             Close(animate: false);
+-            _ = AskSignaturesThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
++            _ = Pending(AskSignaturesThenConvertAsync(sources, preset, web, _toClipboard, _onJob));
+             return;
+         }
+ 
+@@ -547,13 +553,13 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+         {
+             KeepKeyboard(); // for the save dialog
+             Close(animate: false);
+-            _ = AskThenConvertAsync(sources, preset, _toClipboard, web, _onJob);
++            _ = Pending(AskThenConvertAsync(sources, preset, _toClipboard, web, _onJob));
+             return;
+         }
+ 
+         log.LogInformation("Converting {Count} file(s) with preset {Preset}{Web}{Clipboard}", sources.Count, preset.Id,
+             web is null ? "" : " (from a browser)", _toClipboard ? " (from the clipboard)" : "");
+-        var job = conversions.Start(sources, preset, showInToast: false, web, _toClipboard);
++        var job = conversions.Start(sources, preset, showInToast: _window is null, web, _toClipboard);
+         if (job is null || _window is null)
+         {
+             Close();
+@@ -565,6 +571,40 @@ private void Convert(int index, int sub, IReadOnlyList<string> files, WebDrop? w
+         ReturnKeyboard(); // the ring shows the conversion; nothing here needs the keyboard any more
      }
  
-+    /// <summary>Filee Rust: hosted requests (merge order, save dialog) still waiting for the user.</summary>
++    /// <summary>Filee Rust: hosted requests (merge order, asks, save dialog) still waiting for the user.</summary>
 +    public static int HostedPending => _hostedPending;
 +
 +    private static int _hostedPending;
 +
 +    /// <summary>
 +    /// Filee Rust (<c>--hosted --run=&lt;id&gt;</c>): runs preset <paramref name="presetId"/> on <paramref name="files"/>
-+    /// as a drop on its slice would, without a donut: a tool opens its window, a merge asks for the order, "Ask every
-+    /// time" asks where to save, anything else converts with the toast.
++    /// as a drop on its slice would, without a donut: the same <see cref="Dispatch"/> opens its window, asks what it
++    /// asks, or converts (with the toast, as no donut shows a ring).
 +    /// </summary>
 +    public void RunHosted(string presetId, IReadOnlyList<string> files)
 +    {
@@ -659,22 +789,7 @@ index 943831e..9a1b705 100644
 +            return;
 +        }
 +        log.LogInformation("Hosted run of preset {Preset} on {Count} file(s)", preset.Id, sources.Count);
-+        if (preset.IsTool)
-+        {
-+            windows.ShowTool(sources, preset, null);
-+            return;
-+        }
-+        if ((preset.TargetFormat == "pdf" && preset.Pdf.MergeIntoSingle || preset.JoinsIntoOneMedia || preset.JoinsImages) && sources.Count > 1)
-+        {
-+            _ = Pending(MergeInOrderAsync(sources, preset.Clone(), null));
-+            return;
-+        }
-+        if (preset.Output.AskEveryTime)
-+        {
-+            _ = Pending(AskThenConvertAsync(sources, preset));
-+            return;
-+        }
-+        conversions.Start(sources, preset);
++        Dispatch(preset, sources, null);
 +    }
 +
 +    private static async Task Pending(Task task)
@@ -690,14 +805,14 @@ index 943831e..9a1b705 100644
 +        }
 +    }
 +
-     private async Task MergeInOrderAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web)
+     private async Task MergeInOrderAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web, bool toClipboard, bool keepOrder)
      {
-         try
+         // The donut's job callback, taken now: the window may be waiting a while, and another donut may open meanwhile.
 diff --git a/src/Filee.App/Services/SingleInstance.cs b/src/Filee.App/Services/SingleInstance.cs
-index 93a25df..8a6892f 100644
+index 9ad497a..43f25df 100644
 --- a/src/Filee.App/Services/SingleInstance.cs
 +++ b/src/Filee.App/Services/SingleInstance.cs
-@@ -11,7 +11,8 @@ namespace Filee.App.Services;
+@@ -12,7 +12,8 @@ namespace Filee.App.Services;
  public sealed class SingleInstance : IDisposable
  {
      // string.GetHashCode() is randomized per process, so a stable hash is required for both processes to agree.
@@ -708,10 +823,10 @@ index 93a25df..8a6892f 100644
      private readonly string _name;
      private readonly CancellationTokenSource _cts = new();
 diff --git a/src/Filee.Core/Settings/UserDataStore.cs b/src/Filee.Core/Settings/UserDataStore.cs
-index b788b69..a7f80b8 100644
+index f7f84f4..e288763 100644
 --- a/src/Filee.Core/Settings/UserDataStore.cs
 +++ b/src/Filee.Core/Settings/UserDataStore.cs
-@@ -331,7 +331,26 @@ private void Write<T>(string path, T value, JsonTypeInfo<T> type)
+@@ -475,7 +475,26 @@ private void Write<T>(string path, T value, JsonTypeInfo<T> type)
              var temp = path + ".tmp";
              using (var stream = File.Create(temp))
                  JsonSerializer.Serialize(stream, value, type);
@@ -740,10 +855,10 @@ index b788b69..a7f80b8 100644
      }
  }
 diff --git a/src/Filee.Engines/EngineRegistry.cs b/src/Filee.Engines/EngineRegistry.cs
-index 5212f3c..da254dd 100644
+index 777102f..01d4c83 100644
 --- a/src/Filee.Engines/EngineRegistry.cs
 +++ b/src/Filee.Engines/EngineRegistry.cs
-@@ -32,7 +32,7 @@ public static class EngineRegistry
+@@ -36,7 +36,7 @@ public static class EngineRegistry
      /// <summary>
      /// Instantiates all converters. Order only matters as a tie-breaker when no priority is set, so it mirrors
      /// AppSettings.EnginePriority: built-in engines first, the optional downloads last. Software installed on the
@@ -752,10 +867,10 @@ index 5212f3c..da254dd 100644
      /// </summary>
      /// <param name="loggers">
      /// The app's log; FFmpeg writes which hardware encoders work and when one failed, LibreOffice when a file needed
-@@ -71,9 +71,16 @@ public static IReadOnlyList<IConverter> CreateAll(EngineEnvironment env, ILogger
-         new VisionConverter(), // before Tesseract: a Mac's OCR step (Tesseract reads the languages Vision doesn't)
-         new TesseractConverter(),
+@@ -98,9 +98,16 @@ private static IConverter[] Every(EngineEnvironment env, ILoggerFactory? loggers
+         new TesseractConverter(loggers?.CreateLogger<TesseractConverter>()),
          new CalibreConverter(),
+         new WeasyPrintConverter(),
 -        new LibreOfficeConverter(env, loggers?.CreateLogger<LibreOfficeConverter>()),
 +        .. OfficeEngines(env, loggers), // Filee Rust: Microsoft Office first, LibreOffice behind it
      ];
@@ -771,10 +886,10 @@ index 5212f3c..da254dd 100644
      public static IPdfMerger? FindPdfMerger(IEnumerable<IConverter> converters) =>
          converters.OfType<IPdfMerger>().FirstOrDefault();
 diff --git a/src/Filee.Engines/Infrastructure/EngineInstaller.cs b/src/Filee.Engines/Infrastructure/EngineInstaller.cs
-index 90b5cf0..751be38 100644
+index 9904537..6cbb6cc 100644
 --- a/src/Filee.Engines/Infrastructure/EngineInstaller.cs
 +++ b/src/Filee.Engines/Infrastructure/EngineInstaller.cs
-@@ -331,6 +331,18 @@ private static string MsiProgramFolder(string id, string staging)
+@@ -829,6 +829,18 @@ private static string MsiProgramFolder(string id, string staging)
                            ?? throw new InvalidDataException("ebook-convert.exe not found in the calibre package.");
              return Path.GetDirectoryName(convert)!;
          }

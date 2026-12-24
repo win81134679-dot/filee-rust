@@ -20,6 +20,10 @@ pub struct Slice {
     pub children: Vec<Slice>,
     /// How the slice runs when picked.
     pub action: SliceAction,
+    /// The preset's full name for the hub's hint (the slice may show its short name); empty: `label`.
+    pub full_name: String,
+    /// The text under the label says what the slice does ("Move to folder"), so `donut.showCaptions` off keeps it.
+    pub keep_caption: bool,
 }
 
 /// What picking a slice does.
@@ -51,6 +55,9 @@ pub struct Palette {
     pub dark: bool,
     pub accent: u32,
     pub accent_text: u32,
+    /// The accent fill under the pointer and while pressed.
+    pub accent_hover: u32,
+    pub accent_pressed: u32,
     pub surface: u32,
     pub surface_alt: u32,
     pub text: u32,
@@ -70,7 +77,9 @@ impl Default for Palette {
         Palette {
             dark: false,
             accent: 0xFF7F77DD,
-            accent_text: 0xFFFFFFFF,
+            accent_text: 0xFF16141A,
+            accent_hover: 0xFF928BE2,
+            accent_pressed: 0xFF9992E4,
             surface: 0xFFFFFFFF,
             surface_alt: 0xFFF3F2F8,
             text: 0xFF1F1D2B,
@@ -89,11 +98,14 @@ impl Default for Palette {
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     /// A drag gesture passed its threshold over the file manager: show the donut before files are known.
-    DragStarted { x: i32, y: i32 },
+    /// `back`: the gesture opens the donut on its back face.
+    DragStarted { x: i32, y: i32, back: bool },
     /// The mouse button of that drag went up (the OLE drop may or may not follow).
     DragEnded,
     /// A key chord / hold gesture: read the file manager's selection and show the donut in click mode.
-    SelectionGesture { x: i32, y: i32 },
+    SelectionGesture { x: i32, y: i32, back: bool },
+    /// A click gesture: as `SelectionGesture`, but only over a file manager.
+    ClickGesture { x: i32, y: i32 },
     /// The flip key or a wheel turn while a drag donut shows files.
     Flip,
 }

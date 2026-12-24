@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 
 use super::geometry::*;
-use super::logic::{Hub, Menu};
+use super::logic::{shows_caption, Hub, Menu};
 use crate::model::{Palette, Slice};
 
 const LABEL_SIZE: f32 = 13.0;
@@ -339,7 +339,20 @@ impl Renderer {
                 p,
                 m.style.opacity,
                 m.style.corner,
-                &SliceDraw { center, r1, r2, mid, span: span(n), count: n, open, hover, flip_width, item, hot },
+                &SliceDraw {
+                    center,
+                    r1,
+                    r2,
+                    mid,
+                    span: span(n),
+                    count: n,
+                    open,
+                    hover,
+                    flip_width,
+                    item,
+                    hot,
+                    caption: shows_caption(m.style.captions, item, m.items.iter()),
+                },
             );
         }
         if let Some(f) = &m.flip {
@@ -364,6 +377,7 @@ impl Renderer {
                         flip_width: width,
                         item: &o.item,
                         hot: o.hot,
+                        caption: shows_caption(m.style.captions, &o.item, f.old.iter().map(|o| &o.item)),
                     },
                 );
             }
@@ -417,7 +431,7 @@ impl Renderer {
             self.fill(&shape, color(p.accent, 0.82 * s.hover.clamp(0.0, 1.0) * alpha));
         }
         let (maxw, maxh) = (s.span * (s.r1 + s.r2) / 2.0 - 10.0, s.r2 - s.r1 - 16.0);
-        self.label(p, s.item, s.center, (s.r1 + s.r2) / 2.0, s.mid, maxw, maxh, s.hot, alpha, true);
+        self.label(p, s.item, s.center, (s.r1 + s.r2) / 2.0, s.mid, maxw, maxh, s.hot, alpha, s.caption);
         unsafe {
             self.target.SetTransform(&matrix(Affine::IDENTITY));
         }
@@ -605,6 +619,8 @@ struct SliceDraw<'a> {
     flip_width: f64,
     item: &'a Slice,
     hot: bool,
+    /// Draw the short target text under the name (`donut.showCaptions`).
+    caption: bool,
 }
 
 fn fg_caption(p: &Palette, hot: bool) -> u32 {

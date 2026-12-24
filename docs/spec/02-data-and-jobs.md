@@ -1,6 +1,8 @@
-# 02 資料格式與轉檔流程（Rust 常駐外殼 × 上游 Filee v2.2.0）
+# 02 資料格式與轉檔流程（Rust 常駐外殼 × 上游 Filee v2.8.0）
 
 範圍：四個 JSON 檔、history 寫法、ConversionService 與 `filee-cli convert` 行為、自動轉換資料夾、SingleInstance／命令列／登錄檔、移植風險。
+**版本**：本文原以 v2.2.0 寫成，2026-12-25 依 v2.8.0 更新。改過的事實寫在原處，新增的行為在〈8. v2.8.0 的變動〉。沒標「v2.8.0」的行號與〈附〉的實測紀錄仍是 v2.2.0 的。
+
 出處縮寫：`src/` 指 `upstream/src/`；`Core/…` = `src/Filee.Core/…`、`App/…` = `src/Filee.App/…`、`Cli/…` = `src/Filee.Cli/…`、`WinPlat/…` = `src/Filee.Platform.Windows/…`。行號是 v2.2.0 原始碼的實際行號。
 標記：**〔實測〕** = 我在這台機器跑過；**〔讀碼〕** = 只讀原始碼；**〔未實測〕** = 推論，沒驗證。
 
@@ -36,23 +38,23 @@
 | BOM 輸入 | .NET 的 `Deserialize(Stream)` 會略過 UTF-8 BOM（我印象中如此）〔未實測〕；Rust 一律寫無 BOM，別賭 | — |
 | 其他 sidecar | `explorer-menu.txt`（§5.4）、`logs\filee-YYYYMMDD.log`、`libreoffice-profiles\`、（FILEE_DATA_DIR 時）`engines\` | — |
 
-**載入時的遷移與一致化**（`UserDataStore.cs:70-91`）：讀完四檔 → `SettingsMigrations.Apply`（settings）→ `ApplyToLibrary`（presets+profiles；只在 `profiles.json` 存在時）→ `EnsureConsistency`（:272-302）→ 若 `schemaVersion < 54` 立刻回寫 settings；若庫被遷移就回寫 presets+profiles。
+**載入時的遷移與一致化**（`UserDataStore.cs:70-91`）：讀完四檔 → `SettingsMigrations.Apply`（settings）→ `ApplyToLibrary`（presets+profiles；只在 `profiles.json` 存在時）→ `EnsureConsistency`（:272-302）→ 若 `schemaVersion < 149`（v2.2.0 是 54）立刻回寫 settings；若庫被遷移就回寫 presets+profiles。
 `EnsureConsistency` 做的事：profile 的 `presetIds`／`backPresetIds` 去除不存在的 id、去重、最多 12 個（`ToolbarProfile.MaxSlices=12`）；`targetFormat=="group"` 的 preset 強制 `kind=Group`；group 的 `subPresetIds` 只留存在且非 group 者、去重、最多 6（`Preset.MaxSubPresets=6`）；沒有任何 `isFallback` profile 就補內建的 mixed。**這些只改記憶體，只有下次 SaveLibrary 才落地。**
 
 **對 Rust 的規則**
-- 看到 `schemaVersion > 54`（上游比你新）→ 不要寫 settings.json（可能丟欄位），只讀。
-- 看到 `schemaVersion < 54` → 不要自己遷移；呼叫一次任意 CLI 指令（例如 `filee-cli.exe presets`，啟動就會 `Load()` 並回寫遷移結果）再重讀。
+- 看到 `schemaVersion > 149`（上游比你新）→ 不要寫 settings.json（可能丟欄位），只讀。
+- 看到 `schemaVersion < 149` → 不要自己遷移；呼叫一次任意 CLI 指令（例如 `filee-cli.exe presets`，啟動就會 `Load()` 並回寫遷移結果）再重讀。
 - 絕不寫 `.broken`、`.tmp` 以外的 sidecar；寫檔用同資料夾 `.tmp` + `MoveFileExW(REPLACE_EXISTING)`，與上游一致。
 
 ---
 
 ### 1.2 `settings.json`（`AppSettings`，`Core/Settings/AppSettings.cs:123-297`）
 
-目前 `CurrentSchemaVersion = 54`（:126）。欄位與預設（括號內為本機實測值）：
+目前 `CurrentSchemaVersion = 149`（v2.8.0 的 `AppSettings.cs:217`；外殼 `core/store.rs` 的 `SCHEMA_VERSION` 要一樣，`工具/build_release.py` 會比對）。v54 之後 `settings.json` 本身沒有遷移步驟，只換版本號、多了有預設值的新屬性。欄位與預設（括號內為本機實測值）：
 
 | 欄位 | 型別 | 預設 | 備註 |
 |---|---|---|---|
-| `schemaVersion` | int | 54 | |
+| `schemaVersion` | int | 149 | |
 | `language` | string | `"auto"` | `auto`／`en`／`ko`／`zh-CN`…（`App/Assets/i18n/*.json` 有 16 種：ar de en es fr hi ja ko ne pl pt-BR pt-PT ru th tr zh-CN zh-TW） |
 | `startWithSystem` | bool | true | 對應 Run 機碼（§5.4） |
 | `contextMenuEnabled` | bool | true | |
@@ -203,6 +205,7 @@ write history.json (atomic)
 `HistoryEntry.From` 的內容規則：
 - `state` = job.State（規則見 §3.1）；`sources` = `job.Sources`；`outputs` = `job.Outputs`（每檔輸出攤平）。
 - `failures` = 每個 `FileState.Failed` 的檔案 → `{source, errorKey, errorDetail}`（**Cancelled 不進 failures**）。
+- v2.8.0 多了 `presetNameKey`（`HistoryEntry.cs:20`，排在 `presetName` 後）：內建 preset（`name` 空白、有 `nameKey`）且顯示的就是翻譯名時寫入，歷史頁才會跟著語言換。外殼照做（`core/history.rs`）。
 - `preset` = 有失敗且 `!image.hidesAreas` 時才存 `preset.Clone().WithoutPassword(mark:true)`（`Core/Presets/Preset.cs:240-252` 附近 `WithoutPassword`）。
 - `undoable`（:77-102）：逐檔逐輸出；輸出若等於來源路徑（Only-if-smaller + Replace original 保留來源）跳過；**只要有任何輸出不是檔案（資料夾、Extract）、或旁邊存在 `<檔名>_files` 資料夾，整個 job 的 undoable 回 `[]`**；以路徑去重（Windows 不分大小寫）；超過 `MaxUndoable=500` 個也回 `[]`。每筆記 `Length`＋`LastWriteTimeUtc`。
 - `originalsInTrash` = 任一檔 `OriginalInTrash`。
@@ -247,7 +250,8 @@ CLI `--json` 輸出（§3.5）提供每檔 `source/state/outputs/error/notice/mi
 ### 3.2 進度回報粒度、取消
 
 - **引擎內部進度**：App 內 `JobUpdated` 事件頻繁觸發（`ConversionService.cs:206-211` 用 coalesce 合併到 UI 執行緒 Background 優先序），粒度是每檔 0..1 的 `Progress`。
-- **CLI 完全沒有進度輸出**。〔實測〕JSON 模式只在結束時印一次；人類可讀模式每檔完成時印一行（`Cli/Cli.cs:123-151` `RunJobAsync` 的 `Print`，掛在 `JobUpdated`，只印「已不是 Pending/Running」的檔）。實測 6 張圖 AVIF：6 行在 1.63–1.86 s 內陸續印出，**順序＝完成順序（平行）**，最後一行 `Converted 6 of 6 file(s).`。
+- v2.8.0：`--json` 另外往 **stderr** 寫事件行（`{"event":"progress"|"file",…}`），加 `--quiet` 就不寫（JSON 主文照寫）。外殼的 JSON 模式一律 `--json --quiet`，仍用人類模式的逐行結果當進度。
+- **CLI（v2.2.0）完全沒有進度輸出**。〔實測〕JSON 模式只在結束時印一次；人類可讀模式每檔完成時印一行（`Cli/Cli.cs:123-151` `RunJobAsync` 的 `Print`，掛在 `JobUpdated`，只印「已不是 Pending/Running」的檔）。實測 6 張圖 AVIF：6 行在 1.63–1.86 s 內陸續印出，**順序＝完成順序（平行）**，最後一行 `Converted 6 of 6 file(s).`。
 - **Rust 顯示進度的做法（建議）**：
   1. 一律用**人類可讀模式**（不加 `--json`）讀 stdout 逐行（UTF-8，CLI 已 `Console.OutputEncoding = UTF8`，`Cli/Program.cs:7`）；以「已完成檔數 / 總檔數」當進度條，單檔 job 用不定進度。
   2. 行格式（`Cli.cs:153-165`）：`ok    <src> -> <out1>, <out2>[ (notice)][ (missing fonts: …)]`、`skip  <src> (the output file already exists)`、`stop  <src> (cancelled)`、`fail  <src>: <message>`；最後一行 `Converted N of M file(s)[, K failed].`。路徑會**縮成相對於 cwd**（`Shorten`，`Cli.cs:176-181`；在 cwd 之內才縮）→ Rust 啟動時固定 cwd，行首狀態字（`ok`/`skip`/`stop`/`fail`，後接空白）+ 逐一比對你送進去的來源清單前綴，即可歸屬到檔案；輸出路徑含 `, ` 或 ` -> ` 時有歧義。
@@ -268,6 +272,7 @@ CLI `--json` 輸出（§3.5）提供每檔 `source/state/outputs/error/notice/mi
 | `{preset}` token | ⚠ **用英文名稱**（`CliHost.cs:25` `EnglishTexts`；`Cli.cs:126`） | 用 UI 語言名稱 |
 | `output.askEveryTime`（每次詢問存檔位置） | ❌ 直接用 `location`（`OutputRule.cs:40-44` 註解明說「command line 無法詢問」） | 甜甜圈放開後彈存檔對話框（`RadialController.cs:476`、`AskedLocation.ForFile/ForFolder`） |
 | 瀏覽器拖曳（virtual file／URL／blob） | ❌ | `WebDrop`/`WebDownloader`（`ConversionService.cs:69-92`、`BrowserDropOptions` :156-161；佔位檔在 `%TEMP%\Filee\web\<drop>\drop\<n>\`） |
+| 加密壓縮檔的密碼（v2.8.0） | ❌ 只有 `--password`，沒有詢問；失敗訊息 `… is password-protected. Filee cannot unpack encrypted archives without its password.` | App 開密碼視窗。外殼認出這句（或 `the password is wrong.`）就用 `--hosted --run=<id>` 把失敗檔交給 Filee（`core/jobs.rs` `locked_archives`；監看資料夾不交） |
 | 互動工具（Crop、Cut a clip、Edit pictures、Pixelate/blur、PDF 頁面編輯、試算表列印工作室） | ❌（`found.IsTool` → 退出碼 2，`Cli.cs:263-266`） | 各自視窗；**這些工具自己呼叫 `AddHistory`**（`CropOverlayViewModel.cs:474`、`PdfPageEditorViewModel.cs:357`、`SpreadsheetPrintStudioViewModel.cs:323`）。Filee.exe 沒有「直接開某工具」的命令列參數，只有 `--convert <檔>` 開甜甜圈（`CommandLine.cs:5-9`） |
 | Undo（輸出丟資源回收筒）、Retry、Toast、成功三次後的星星提示 | ❌ | `HomePageViewModel`、`ConversionService.CountSuccess` |
 | 寫 history | ❌ | `ConversionService.OnJobFinished` |
@@ -359,6 +364,12 @@ ok    wf\top.png -> wfout\TOP_X.jpg
 ```
 子資料夾結構、檔名 pattern、renames 全部生效。**坑**：設了 `FILEE_DATA_DIR` 後，下載式引擎的根目錄變成 `<該資料夾>\engines`（`src/Filee.Engines/Infrastructure/EngineEnvironment.cs:25-30`），而不是 `%LOCALAPPDATA%\Filee\engines`；`libreoffice-profiles` 與 logs 也隨資料夾走。本機 `%LOCALAPPDATA%\Filee\engines` 目前只有 `ocr-languages`（`searchable-pdf` 用得到）；臨時資料夾要放一個指向它的目錄連結（junction）才找得到。內建引擎（隨安裝在 `C:\Program Files\Filee\engines\{7zip,rhwp}`）不受影響。junction 的建立請依防毒規則先問使用者；或改成「Rust 把臨時 preset 直接加進真正的 presets.json」（會污染使用者庫，**不建議**）。
 
+**v2.8.0 的 CLI 變動**（`src/Filee.Cli/Cli.cs`）：
+- `--json` 時，用法類錯誤（結束碼 2／3：找不到輸入、沒有可轉的檔、不是轉換類 preset…）改在 **stdout** 印 `{"error": "…", "errorKey": "cli.…"}`，stderr 沒有東西。不加 `--json` 時仍是 stderr 的 `filee: …`。
+- `formats <id> --json`：`{id, name, category, extensions, writable, targets[], withEngines[], needsEngines{目標:[套件]}}`。外殼的可用性表用它（`core/formats.rs` `parse_targets_json`）。文字版的引擎那段改成單行 `With optional engines: heic (libheif), …`，不要再解析它。`targets` 現在會列出 `folder`。
+- `convert` 的檔案項目多了 `errorKey`、`needsEngines`；人類模式中沒有輸出的 `ok` 行改到最後才印。
+- CLI 一律把 `output.trashOriginalAfterConvert` 關掉（`Cli.cs:368`）；`CopyToFolder` 種類的 preset 當成互動工具拒收。
+
 ---
 
 ## 4. 自動轉換資料夾
@@ -391,6 +402,13 @@ ok    wf\top.png -> wfout\TOP_X.jpg
 - ready 的檔先以 `key = path|length|lastWriteTicks` 查 `_handled`（記憶體集合）去重 → 同版本不重轉；排序後一次交給 `_convert`（一批一個 job）。一次只跑一批（`_busy` 旗標；忙時新檔等下一次 tick）。
 - 批次結束：把 `job.Outputs` 記進 `GeneratedWatchOutputs`（見下）與 `_handled`；`originals==MoveToOriginals` 時，`Done` 的來源搬到 `<folder>\originals\<相對路徑>`，重名加 ` (2)`（`MoveToOriginals`，:259-277；來源不在 folder 內或已在 originals 內則不動）。
 - `ShouldIgnore`（:212-239）排除：檔名空、以 `~$` 或 `.` 開頭、`desktop.ini`/`thumbs.db`、副檔名 `.tmp .temp .part .partial .crdownload .download .opdownload .!ut .filepart`；輸出資料夾**專用子樹**內的檔（輸出等於 folder 或其父層時不排除整個 root，issue #234）；`originals` 內；`includeSubfolders=false` 時不在 folder 本層；`FormatRegistry.Detect(path)==null`（不是 Filee 認得的格式）；不符合 `include`；目錄／隱藏／系統屬性。
+
+v2.8.0 的 `FolderWatcher` 多了這些，外殼 `core/watch.rs` 照做：
+- `ShouldIgnore` 再排除：`~` 結尾；`.bak`（除非規則的 `include` 樣式含 `bak`）；程式（`.exe`／`.dll`）；路徑任一段是 `.filee-copy-*.tmp`。
+- 連結（junction、symlink）不跟（外殼的目錄列舉本來就跳過）。
+- 開頭 4 KB 全是 0 的檔最多再等 30 秒（程式先佔大小、之後才寫資料）。
+- 失敗的檔 10 秒後重試一次（同一版本只一次）。
+- `MoveToOriginals` 只搬「送轉時那一版」：轉的時候又被寫過的留著，重新排隊。
 
 **`.filee-watch-*.json` 狀態檔**（`GeneratedWatchOutputs.cs`，檔內行號＝輸出行號 −118）：
 - 只在「輸出會寫回被監看的樹內」（輸出資料夾＝folder，或不在 folder 內以外的情形，`FolderWatcher` 的 :262-264 判斷）時才寫，避免重啟後把昨天的輸出再轉一次。
@@ -527,7 +545,7 @@ Rust 版的含意：
 8. **Win11 頂層右鍵選單由上游 DLL 啟動 `Filee.exe`**：Filee.exe 必須保留安裝。Rust 持有管道時每次右鍵都會多一個 Filee.exe（.NET 冷啟動）只為了轉發；延遲約為 .NET 冷啟動時間〔未量測〕。選單本身的開關可由 Rust 直接寫／刪 `explorer-menu.txt`。
 9. **管道安全**：上游用 `CurrentUserOnly`。Rust 的 server 也要限制到目前使用者，否則同機其他使用者可以對你的甜甜圈注入任意檔案清單。另外 `--convert-list` 只刪 `%TEMP%\Filee-convert-*.txt`，Rust 照做，不要刪別處的檔。
 10. **Windows 路徑比較不分大小寫**（`FileSystemPaths.Comparer`＝`OrdinalIgnoreCase`）：去重、`IsInside`、`_handled` key 都要照做。
-11. **schema 漂移**：`schemaVersion` 現在是 54，上游每次改版可能 +1 並新增欄位。Rust 的讀取層要容忍未知欄位、缺欄位用上游的預設值（尤其 `startWithSystem` 預設 true、`keepHistory` 預設 true、`historyLimit` 預設 200），寫入層永遠保留未知欄位。Preset 內部選項類別不要建 struct，原樣傳遞。
+11. **schema 漂移**：`schemaVersion` 現在是 149（v2.2.0 是 54），上游每次改版可能 +1 並新增欄位。Rust 的讀取層要容忍未知欄位、缺欄位用上游的預設值（尤其 `startWithSystem` 預設 true、`keepHistory` 預設 true、`historyLimit` 預設 200），寫入層永遠保留未知欄位。Preset 內部選項類別不要建 struct，原樣傳遞。
 12. **JSON 讀寫細節**：`modifiers` 是 flags 字串（`"Ctrl, Alt"`）；時間欄位要精確到 100ns（`writtenUtc` 逐字比對）；`.filee-watch-*.json` 是**PascalCase**、不縮排，與其他四檔的 camelCase 不同。
 13. **Bitdefender**：不要自動建 Run 機碼／捷徑／排程；不要把 Rust exe 複製到 AppData 再啟動；臨時資料夾放 `%TEMP%` 下沒事（只放 JSON）；junction 屬於「改系統結構」，先問使用者。
 
@@ -562,3 +580,13 @@ Rust 版的含意：
 - `history.json` 真實內容樣本（本機是 `[]`，也不能為了取樣去觸發 App 轉檔）；`finishedAt` 格式為依 .NET 行為推論。
 - .NET 讀 UTF-8 BOM 的行為（沒測）。
 - Rust 當 first instance 時 Win11 DLL 啟動的 `Filee.exe` 轉發延遲（沒量）。
+
+---
+
+## 8. v2.8.0 的變動（資料、preset、CLI）
+
+**presets／profiles 遷移**（`UserDataStore.cs` 的 `ApplyToLibrary`，v55–v149）：多數只讓內建 donut 認新副檔名；其餘把新 preset 加進 library（不上 donut）。會動到 donut 的：57 Caption 放上 video／audio；74 新增 `folders` donut（`to-iso`）；84 `folders` 仍只有 `to-iso` 時補 `to-zip`、`zip-all`；143 新增 embroidery donut（dst／jef／pes 從 vector 移過去）。140 把使用者改過的 PPTX preset 設 `editableSlides=false`。PDF donut 升級後不變；新安裝的版面不同（`BuiltInData.cs:1010`），`core/integration.rs` 兩種都認得。
+
+**新的 preset 種類與旗標**：`kind:"CopyToFolder"`；`askCompression`、`pdf.askPageRange`、`media.askRingtonePart`、`archive.askIsoVolumeLabel`、`image.adjustEachRaw`、`pdf.cleanUp`、`output.trashOriginalAfterConvert`。這些要開視窗或只有 App 做得到，走 `--hosted --run=<id>`（判斷式在 `core/profiles.rs`）。
+
+**Portable 標記**：官方 Portable zip 帶 `filee.portable`，留著資料會寫到 `app\data`；`工具/build_release.py` 組 stage 時刪掉並檢查。

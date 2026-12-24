@@ -118,6 +118,13 @@ pub fn build_entry(
     entry.insert("finishedAt".into(), json!(finished_at));
     entry.insert("presetId".into(), json!(job.preset_id));
     entry.insert("presetName".into(), json!(preset_name));
+    // A built-in preset shown under its translated name: the history page then follows the language (upstream 2.8.0).
+    if let Some(p) = preset {
+        let blank = p.get("name").and_then(Value::as_str).unwrap_or("").trim().is_empty();
+        if let Some(key) = p.get("nameKey").and_then(Value::as_str).filter(|k| blank && !k.is_empty()) {
+            entry.insert("presetNameKey".into(), json!(key));
+        }
+    }
     entry.insert("state".into(), json!(state_name(job.state)));
     entry.insert("sources".into(), paths_json(sources.iter().copied()));
     entry.insert("outputs".into(), paths_json(outputs.iter().copied()));
@@ -280,6 +287,23 @@ mod tests {
         let obj = entry.as_object().unwrap();
         assert!(!obj.contains_key("preset") && !obj.contains_key("watchRuleId"));
         assert_eq!(obj["failures"], json!([]));
+    }
+
+    #[test]
+    fn a_built_in_preset_name_is_recorded_with_its_key() {
+        let entry_of = |preset: &str| {
+            let preset: Value = serde_json::from_str(preset).unwrap();
+            build_entry(&status(JobState::Completed), None, Some(&preset), "Shown", "id", "t", &info_ok, &no_dir)
+        };
+        // Blank name, a key: the history page follows the language.
+        let entry = entry_of(r#"{"id":"merge-pdf","name":"","nameKey":"preset.merge_pdf"}"#);
+        assert_eq!(entry["presetNameKey"], "preset.merge_pdf");
+        let keys: Vec<&String> = entry.as_object().unwrap().keys().collect();
+        assert_eq!(keys[3..6], ["presetName", "presetNameKey", "state"]);
+        // The user's own name, or a group of ours with an empty key: no key.
+        for preset in [r#"{"name":"Mine","nameKey":"preset.merge_pdf"}"#, r#"{"name":"","nameKey":""}"#, r#"{"name":"PNG"}"#] {
+            assert!(entry_of(preset).get("presetNameKey").is_none(), "{preset}");
+        }
     }
 
     #[test]

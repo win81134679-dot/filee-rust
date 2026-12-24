@@ -22,24 +22,25 @@
 | 寬度 | **360 DIP**（視窗寬，含左右各 12 的透明邊）；高度 `SizeToContent=Height` 隨內容 | `ToastWindow.axaml:9-10` 〔高〕 |
 | 視窗內邊距 | ItemsControl `Margin=12`（四邊）。**卡片實際寬 = 360 − 24 = 336 DIP**。這圈透明邊是留給卡片陰影的 | `ToastWindow.axaml:75` 〔高〕 |
 | 卡片間距 | StackPanel `Spacing=8`（垂直） | `ToastWindow.axaml:77-79` 〔高〕 |
-| 排序 | 新 job 插在最上面（`ToastJobs.Insert(0, vm)`）；視窗**貼右下角錨定**，job 增加時整個視窗向上長 | `A/Services/ConversionService.cs:90`、`ToastWindow.axaml.cs:20,78-88` 〔高〕 |
+| 排序 | **v2.8.0：舊的在上、新的接在下面**（`A/Views/ToastWindow.axaml.cs:161`，`ToastJobs.Reverse()` 後 append）；視窗貼右下角錨定、向上長。2.2.0 是新的插最上面。外殼 `ui/toast.rs` `upsert` | 〔高〕 |
 | 螢幕 | **只用主螢幕**（`Screens.Primary`）的**工作區**（`WorkingArea`，已扣掉工作列） | `ToastWindow.axaml.cs:78-88` 〔高〕 |
-| 位置公式 | `x = WorkArea.Right − 視窗寬px − 12`；`y = WorkArea.Bottom − 視窗高px − 12`。視窗寬高 = `ceil(DIP × 螢幕縮放)`。**這個 12 是實體 px，不乘縮放**（上游小瑕疵；內側透明邊 12 DIP 有乘縮放）。100% 縮放時卡片右／下緣離工作區邊 = 12 + 12 = 24 px；150% 時 = 12 + 18 = 30 px | `ToastWindow.axaml.cs:14,78-88` 〔高〕 |
+| 位置公式 | **v2.8.0：邊距 12 DIP 乘縮放**（`ToastWindow.axaml.cs:281`）：`x = WorkArea.Right − 視窗寬px − round(12×scale)`，y 同理；視窗寬高 = `ceil(DIP × 螢幕縮放)`。卡片右／下緣離工作區邊 = 邊距＋內側透明邊 = 24 DIP。外殼 `margin_px` | 〔高〕 |
 | 重新定位時機 | 每次視窗尺寸改變（`SizeChanged`）與顯示時 | `ToastWindow.axaml.cs:20,70` 〔高〕 |
 | 顯示／隱藏 | 視窗在「`ToastJobs` 非空」時 `Show()`、空時 `Hide()`；變更在 UI thread `Post` 之後才評估（避免重複卡片，issue #60） | `ToastWindow.axaml.cs:60-76` 〔高〕 |
 | 縮放 | **不套用 UiZoom**（視窗大小 70–180% 的設定對 toast 與所有角落通知無效，永遠 100%，只吃螢幕 DPI） | `D/ARCHITECTURE.md:255-258` 〔高〕 |
-| 高度上限 | 未找到（沒有 max height、沒有捲動；job 很多時會超出螢幕）。搜尋：`ToastWindow.axaml*` | 〔高〕 |
+| 高度上限 | **v2.8.0：放不下的卡片排隊**（`A/Controls/ToastStackPanel.cs`）。可用高 = 工作區高÷縮放 − 24（邊距）− 24（透明邊）；由最舊的往下放、至少一張；放不下時最下面多一條頁尾「`toast.more`＝還有 {0} 則」（卡片底、無框、左右 10、12px `TextSecondary`，高 28＋上距 12）。上游兩張起就保留頁尾位置（因為有收合鈕）；外殼沒做收合，只有真的有人在排隊才保留。上游的收合（`ToastWindow.axaml.cs:189,211`）外殼未做 | 〔高〕 |
 | 其他限制 | toast 不受 `Paused` 影響（暫停只停觸發手勢）；未找到任何依 paused 隱藏 toast 的程式（搜尋：`ToastWindow*`、`ConversionService.cs`） | 〔中〕 |
 
 ### 1.2 卡片版面（每個 job 一張）
 
 `Border.card`（`A/Styles/Soft.axaml:125-132`）：背景 `SurfaceBrush`、邊框 `SubtleBorderBrush` 1px、圓角 `SoftRadius`（預設 16）、陰影 `CardShadow`；toast 把 Padding 覆寫成 **14,12**（左右 14、上下 12；`ToastWindow.axaml:83`）。卡片內 StackPanel `Spacing=8`（`:84`）。由上而下：
 
+0. **v2.8.0 複製鈕**（`ToastWindow.axaml:112`、`.axaml.cs:48`）：Close 左邊隔 4 的 `Button.icon`（20×20、12×12 `Icon.Copy`，`Icons.axaml`）。剪貼簿內容 = 標題、狀態、錯誤明細（全部行，不截斷），空的省略，CRLF 相接（`JobViewModel.cs:73` `NotificationText`；上游另含下載文字、備註、缺字型，外殼的 job 沒有這些）。成功後按鈕顯示 `toast.copied`「已複製」1.5 秒。
 1. **標題列**（`:85-91`）：右側 Close 按鈕（`Button.icon`：透明底、無邊框、`Padding=4`，內含 12×12 的 `Icon.Close` PathIcon，對齊上緣；無障礙名稱 `common.close`）；左側標題 `TextBlock`，字重 SemiBold、單行、尾端 `…` 截斷、垂直置中。標題文字 = `toast.converting` 以 {0}=（單檔 → 檔名；多檔 → `home.files` 的「N 個檔案」）、{1}=preset 顯示名稱（`A/ViewModels/JobViewModel.cs:30-31`）。zh-TW 範例：`foo.png → WebP`。
 2. **下載徽章**（`:92-99`，僅 `IsDownloading`）：見 §1.4。
 3. **進度條**（`:100`，僅 `IsRunning`）：`Value=Progress`、`Maximum=100`、高 6、圓角 999（全圓）（`:68-72`）。軌道／填色為 Avalonia Fluent 預設，填色由 accent 衍生 〔低〕——Filee 沒覆寫 ProgressBar 色（搜尋 `Styles/*.axaml`，只有 `ProgressBar.soft` 的尺寸與圓角，`Soft.axaml:195-199`）。建議：軌道 = `SurfaceAlt`，填色 = `Accent`，實機截圖比對。
 4. **狀態／按鈕列**（`:101-118`，DockPanel）：右側按鈕群（水平、間距 6，順序由左至右：**取消**、**重試**、**檢視（開啟資料夾）**），左側狀態文字（`TextBlock.caption`：12px、`TextSecondaryBrush`、垂直置中）。按鈕 Padding = 10,4（`:103,104,110`）。
-5. **錯誤明細**（`:119-120`，僅 `HasErrors`）：`caption danger`（12px、`DangerBrush`）、自動換行、**最多 4 行**。每個失敗檔一行：`{檔名} — {原因}`（`JobViewModel.cs:113-114`；原因 = `FailureText.Reason`：`loc[ErrorKey ?? "error.conversion_failed"]` ＋ （若有 detail）` ({detail})`；`A/ViewModels/FailureText.cs` 第 13-14 行）。檔名用 `Path.GetFileName`。
+5. **錯誤明細**（`:119-120`，僅 `HasErrors`）：`caption danger`（12px、`DangerBrush`）、自動換行。**v2.8.0 改成 96px 高可捲動、可選取**（`ToastWindow.axaml:146`，約 6 行）；外殼不做捲動，最多 **6 行**、尾端 `…`（複製鈕拿得到全文）。每個失敗檔一行：`{檔名} — {原因}`（`JobViewModel.cs:113-114`；原因 = `FailureText.Reason`：`loc[ErrorKey ?? "error.conversion_failed"]` ＋ （若有 detail）` ({detail})`；`A/ViewModels/FailureText.cs` 第 13-14 行）。檔名用 `Path.GetFileName`。
 6. **備註**（`:121-122`，僅 `HasNotices`）：`caption`、換行、最多 4 行；每個「完成但有備註」的檔一行：`{檔名} — {備註}`；備註 = `loc[NoticeKey]`，若有 `NoticeReasonKey`／`NoticeDetail` 則加括號 `(原因: 細節)`（`JobViewModel.cs:123-126`、`C/Localization/ILocalizer.cs:32-38`）。
 7. **缺字型列**（`:123-128`，僅有缺字型）：右側「取得字型」按鈕（Padding 10,4；僅當至少一個字型有已知網址，`CanGetFonts`）、左側 `caption` 文字 `toast.missing_fonts`（最多 3 行、右邊距 8），內容 = 去重（不分大小寫）、依文化排序、以 `, ` 連接的字型家族，在 RTL 語言外包 LRM（`JobViewModel.cs:128-135`）。點「取得字型」：開瀏覽器到**第一個有網址的字型**的頁面（`ToastWindow.axaml.cs:31-37`）。網址規則（`A/Services/FontSources.cs` 第 9-40 行）：
    - 在 `NoPublicFontPage` 清單（맑은 고딕、Malgun Gothic、함초롬바탕、HCR Batang、함초롬돋움、HCR Dotum、MS Mincho、MS Gothic、MS PMincho、MS PGothic、Yu Mincho、Yu Gothic、Wingdings 1-3、Webdings、Symbol、OpenSymbol）→ 無網址。
@@ -68,6 +69,7 @@
 
 細節：
 - **自動消失計時**：job 結束時（`JobFinished`）才開始，成功／無失敗 = `KeepSuccess` **5 s**，`HasErrors` = `KeepErrors` **15 s**（`ConversionService.cs:20-21,225-226`）；計時不會因滑鼠 hover 暫停（未找到 hover 暫停邏輯，搜尋 `ToastWindow*`、`ConversionService.cs`）。計時到後 `Remove(vm)`：整張卡片直接消失，**沒有離場動畫**。最後一張消失 → 視窗 `Hide()`。
+- **v2.8.0：只有看得到的卡片才倒數**（`A/Services/ToastLifetime.cs`、`ConversionService.cs:347`）：排隊中的卡片不扣時間；輪到它出現才開始（離開畫面就暫停、剩餘時間保留）。外殼 `Card::set_visible`／`expired`。
 - **重試（`CanRetry`）** = 有提供重試回呼 且 非進行中 且 有失敗檔 且（job 沒有 Fetcher，或失敗檔中仍有存在於磁碟的檔）（`JobViewModel.cs:116-117`）。按下 → 移除本卡片，只對「失敗檔」以同一 preset 重跑，產生**新 job 卡片插在最上面**（`ConversionService.cs` `RetryFailed` ≈166-172；`Retry` ≈105-123）。來源已被刪除的檔會被排除；歷史紀錄裡沒存 PDF 密碼，會從 preset 補回。
 - **檢視（`OpenFolderCommand`）** = 對 `Outputs.First()` 呼叫平台的 `RevealInFileManager`（Windows = 開檔案總管並**選取該輸出檔**）（`JobViewModel.cs:148-154`）。**沒有「開啟檔案」按鈕**；多輸出時只選第一個。
 - **關閉（X）**：`Dismiss` → 立即從清單移除（`JobViewModel.cs:159-160`、`ConversionService.cs` `Remove` ≈244-250）。**對進行中的 job 只是隱藏卡片，不會取消轉檔**；之後仍會寫入歷史。要停止請按「取消」（`Job.Cancel()`，`JobViewModel.cs:156-157`）。
@@ -156,7 +158,7 @@
 | 狀態圖示 | **只有一個圖示，沒有 paused／更新中／忙碌等變體**。暫停只改 tooltip 與選單文字。搜尋：`TrayService.cs`、整個 `src` 搜尋 `Icon =` 與 `WindowIcon` | 〔高〕 |
 | tooltip | 暫停中：`triggers.paused`「快捷操作已暫停」；否則 `tray.tooltip`「Filee：按住 {0} 拖曳檔案」，{0} = 第一個「已啟用且 Kind=Drag」的觸發手勢的修飾鍵，格式 `Ctrl + Alt`（`Ctrl`/`Alt`/`Shift`/`Win` 以 ` + ` 連接；順序固定 Ctrl→Alt→Shift→Win；沒有修飾鍵或找不到 → `—`） | `TrayService.cs:77-80`、`A/Services/GestureText.cs:9-17` 〔高〕 |
 | tooltip 初值 | `"Filee"`（macOS 不能 null） | `TrayService.cs:39` |
-| 顯示 | Windows 永遠顯示。`ShowMenuBarIcon` 設定**只對 macOS 生效**（`IsVisible = platform.SupportsDockVisibility ? ShowMenuBarIcon : true`；`SupportsDockVisibility` 只有 macOS 實作為 true）；Windows 上沒有「隱藏匣圖示」的設定 | `TrayService.cs:41,60`；`C/Platform/IPlatformServices.cs:16`、`Filee.Platform.MacOS/MacOSPlatformServices.cs:28` 〔高〕 |
+| 顯示 | **v2.8.0：`showMenuBarIcon`（settings.json，預設 true）在 Windows 也生效**（`TrayService.cs:40,60`；設定頁開關 `general.show_tray_icon`）。外殼 `tray::shows_icon`／`set_visible`：只有明確 `false` 才不放圖示，設定一改就加／移除，Explorer 重啟也不加回。隱藏時沒有選單、也沒有氣泡通知；再開一次捷徑（`--settings`）可回到設定視窗 | 〔高〕 |
 
 ### 3.2 互動
 
@@ -195,11 +197,12 @@
 settings.json 是 camelCase、列舉為**字串**（`UseStringEnumConverter`）、允許註解與結尾逗號（`C/Settings/FileeJsonContext.cs:11-19`）；資料夾：Windows `%APPDATA%\Filee\`，或環境變數 `FILEE_DATA_DIR`（`D/CUSTOM-THEMES.md:3-8`）。Rust 解析要用容許註解／尾逗號的 JSON（如 JSONC／json5 類 crate），否則使用者手改過的檔會讀不進來。
 
 ```jsonc
-"language": "auto",            // 或 en/de/tr/es/ja/ko/zh-CN/zh-TW/pl/hi/ru/ar/pt-PT/pt-BR/fr/ne/th
+"language": "auto",            // 或 en/de/tr/es/ja/ko/zh-CN/zh-TW/pl/hi/ru/ar/fa/pt-PT/pt-BR/fr/ne/th/it/id/vi/bn-BD/mn/uk
 "theme": {
   "style": "Soft",             // "Soft" | "MaterialYou"            預設 Soft
   "mode": "System",            // "System" | "Light" | "Dark"        預設 System
   "accent": "#7F77DD",         // #RRGGBB                            預設 #7F77DD
+  "useSystemFont": false,      // v2.8.0：系統字型排在 Noto 前面（§4.7）
   "presetKey": null,           // null 或 monochrome|lavender|peach|mint|rose|sky|amber|sage
   "cornerRadius": 16,          // 0..28（Math.Clamp）                預設 16
   "reduceMotion": null         // null=跟系統, true, false
@@ -239,6 +242,13 @@ settings.json 是 camelCase、列舉為**字串**（`UseStringEnumConverter`）�
 **`theme.json` 覆寫鍵 ↔ 上列 key**（`ThemeService.cs:57-68`）：`page→PageBrush`、`surface→SurfaceBrush`、`surfaceAlt→SurfaceAltBrush`、`border→SubtleBorderBrush`、`text→TextPrimaryBrush`、`textSecondary→TextSecondaryBrush`、`danger→DangerBrush`、`success→SuccessBrush`、`warning→WarningBrush`。覆寫了 `surface` 時，`ButtonBackground` 也跟著換成它；覆寫了 `surfaceAlt` 時，`ButtonBackgroundPointerOver` 也換（`ThemeService.cs:169-179`）。**陰影、按下色、按鈕邊框、accent 系列都不能用 theme.json 覆寫**（不在 9 個鍵內）。
 
 ### 4.4 accent 如何衍生其他色（Soft 樣式）
+
+**v2.8.0 改了 accent 上的文字色與 hover／pressed**（`A/Services/SoftPalette.cs:198,209`），下表的 `OnAccentBrush` 舊公式（luminance>0.6）作廢：
+
+- WCAG 相對亮度：每通道 `x = v/255`，`x ≤ 0.03928 ? x/12.92 : ((x+0.055)/1.055)^2.4`，權重 0.2126／0.7152／0.0722；`contrast = (亮+0.05)/(暗+0.05)`。
+- `OnAccent(fill)`：白與 `#16141A` 取對比高的。預設 `#7F77DD`、8 個 preset、彩色 swatch 都是 `#16141A`，只有 `#5F5E5A`（與單色的淺色版）是白。
+- `ShiftFill(fill, label, amt)`：`s = Shade(fill, amt)`；`contrast(s,label) ≥ min(contrast(fill,label), 4.5)` 且 `contrast(s,fill) ≥ 1.05` 用 `s`，否則 `Shade(fill, −amt)`。
+- accent 按鈕 hover／pressed：Soft = `ShiftFill(±0.15／−0.20)`，Material You = `−0.08／−0.16`。外殼 `Palette::accent_hover`／`accent_pressed`。
 
 `SoftPalette.ApplyAccent(accent)`（`A/Services/SoftPalette.cs:66-81`）：
 
@@ -289,6 +299,8 @@ settings.json 是 camelCase、列舉為**字串**（`UseStringEnumConverter`）�
 
 ### 4.6 MaterialYou 樣式演算法（`A/Services/MaterialYouPalette.cs`）
 
+**v2.8.0**（`A/Services/MaterialYouPalette.cs:134,197`）：Dark 的 `onPrimary = OnAccent(darkPrimary)`（§4.4）；Light 的 `(primary, onPrimary)` 改由 `LightPrimary` 決定（下面 Light 段的舊式子作廢）：`contrast(seed,白) ≥ 4.5` → `(seed, 白)`；否則明度每次減 0.005（`cand = HSL(h,sat,l')`）直到對比 ≥ 4.5 或 `l' ≤ 0.20`；`l − l' ≤ 0.08` → `(cand, 白)`；否則 `contrast(seed, #1F1E1D) ≥ 4.5` → `(seed, #1F1E1D)`；否則 `(cand, 白)`。中性色沒變。
+
 **只有 `style=MaterialYou` 時才用**，覆蓋 §4.3 的固定色（Light、Dark 各一套）。accent 來源：`presetKey` 命中則取該 preset 的 Light／Dark accent，否則兩者皆為 `theme.accent`。
 
 ```
@@ -317,6 +329,7 @@ HSL 轉換注意：`RgbToHsl` 在 `delta ≤ 1e-5` 時 h=s=0；`HslToRgb` 在 `s
 
 ### 4.7 字型與 fallback 順序
 
+- **v2.8.0**：鏈裡 Devanagari 後多 `Noto Sans Bengali`（`SoftPalette.cs:24`）。`theme.useSystemFont = true` 時（`SoftPalette.cs:230-245`）在整條鏈**前面**加 `Segoe UI Variable Text, Segoe UI, Nirmala UI, Leelawadee UI,`（繁中）`Microsoft JhengHei UI, Microsoft JhengHei, PingFang TC, Noto Sans CJK TC,` 系統 CJK（順序同語言）。外殼 `theme::system_font_chain`；沒裝的家族照舊略過（Windows 11 的 DirectWrite 查得到 `Segoe UI Variable Text`，Windows 10 沒有就由 `Segoe UI` 接手）。
 - 字級：基礎 14；標題 SemiBold 14；caption 12；徽章 11；等級膠囊 11.5；更新內容 12.5。
 - UI 字型鏈 `FontFamilies(language)`（`SoftPalette.cs:122-132`），逗號分隔、依序 fallback（逐字元 fallback）：
   ```
@@ -353,15 +366,16 @@ HSL 轉換注意：`RgbToHsl` 在 `delta ≤ 1e-5` 時 h=s=0；`HslToRgb` 在 `s
 
 ### 5.1 檔案結構與載入
 
-- 位置：`A/Assets/i18n/<code>.json`，共 17 個：`en, de, tr, es, ja, ko, zh-CN, zh-TW, pl, hi, ru, ar, pt-PT, pt-BR, fr, ne, th`（`A/Services/AppLanguages.cs:9-28`，此順序同語言選單順序）。
+- 位置：`A/Assets/i18n/<code>.json`，**v2.8.0 共 24 個**：`en, de, tr, es, ja, ko, zh-CN, zh-TW, pl, hi, ru, ar, fa, pt-PT, pt-BR, fr, ne, th, it, id, vi, bn-BD, mn, uk`（`A/Services/AppLanguages.cs:9-35`，此順序同語言選單順序）。
 - 格式：**單層** `{"key": "文字", ...}`（UTF-8；`zh-TW.json` 1228 個 key，與 `en.json` key 集合完全相同，**沒有缺 key**；我用腳本比對過）。key 為 `區.名稱` 或 `區.名稱.子項`。檔案中的空行無意義；JSON 內沒有註解（標準 JSON）。
 - 佔位符：.NET `string.Format` 風格 `{0}`、`{1}`（零起算），以 `CultureInfo.CurrentCulture` 格式化；格式化失敗（`FormatException`）時回傳**未代入的原字串**。文字內換行是 JSON 的 `\n`。測試保證各語言佔位符與英文一致（`D/ADDING-A-LANGUAGE.md:2-4`）。
 - 查字串規則（`A/Services/LocalizationService.cs:40-43`）：當前語言 → **英文** → **key 本身**。
 - 載入：`LoadStrings(code)` 讀 `avares://Filee/Assets/i18n/{code}.json`；`en` 常駐記憶體作 fallback（`LocalizationService.cs:25-29,150-157`）。語言切換時整批重新發佈，UI 即時更新（`:64-82`）。同時把 `CultureInfo.CurrentUICulture`／`DefaultThreadCurrentUICulture` 設成該語言。
 - **`language = auto` 如何決定**（`LocalizationService.cs:96,99-144`）：
-  1. 設定值若是 17 個代碼之一（不分大小寫）→ 直接用。
+  1. 設定值若是 24 個代碼之一（不分大小寫）→ 直接用。
   2. 否則取「使用者讀 OS 的語言」= 程式啟動當下的 `CultureInfo.CurrentUICulture.Name`（**不是** `InstalledUICulture`；macOS 另有路徑）。
   3. 逐條比對，順序：`de`／`de-*`→de；葡語（`pt*`：region 為 BR（含 `pt-Latn-BR`、`ptbr`）→ pt-BR，其他 → pt-PT；`AppLanguages.cs:31-46`）；`tr`／`tr-*`→tr；`ja*`→ja；`ko*`→ko；`zh*`→（`IsTraditionalChinese` ? **zh-TW** : zh-CN；`zh-TW/zh-HK/zh-MO/zh-Hant*/zh-CHT` → zh-TW，`zh-Hans-TW` 等有 `Hans` → zh-CN，裸 `zh` → zh-CN）；`pl*`→pl；`es*`→es；`hi*`→hi；`ru*`→ru；`ar`／`ar-*`→ar；`fr`／`fr-*`→fr；`ne`／`ne-*`→ne；`th`／`th-*`→th；其餘 → **en**。
+  **v2.8.0 新增**（`LocalizationService.cs:111-168`）：`mn`／`mn-*`（不含 `Mong`）→ mn；`it`、`id`、`vi`、`fa`、`uk`（本身或 `xx-*`）→ 同名。`bn-BD` **沒有** auto 規則，只能手選。
   Windows 上取 OS 顯示語言建議用 `GetUserPreferredUILanguages`（或 `GetUserDefaultUILanguage`）〔低：Avalonia 內部實作未驗證〕。
 - 與函式相關的 i18n 約定：
   - preset 名稱：`DisplayName` = 使用者自訂 `name` → `nameKey` 對應字串 → 目標格式大寫（`ILocalizer.cs:40-43`）。

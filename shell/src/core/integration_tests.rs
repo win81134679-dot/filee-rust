@@ -5,7 +5,8 @@
 //! $env:FILEE_DATA_DIR = "<project>\shell\target\core-test\data"   # copies of settings/presets/profiles/history.json
 //! cargo test -- --ignored --test-threads=1 core::integration_tests
 //! ```
-//! Output goes to `shell\target\core-test\out\`; the data copy is put back after each test.
+//! Output goes to `shell\target\core-test\out\`; the data copy is put back after each test. A copy from an older
+//! upstream is migrated by the CLI at the first test that loads it. Test files: `build\test\`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,7 +59,12 @@ impl Drop for Restore {
 }
 
 fn load_store() {
-    isolated_data_dir();
+    let settings = isolated_data_dir().join(DataFile::Settings.file_name());
+    let schema = util::read_json_file(&settings).and_then(|v| v.get("schemaVersion").and_then(Value::as_i64));
+    if schema.is_some_and(|s| s < store::SCHEMA_VERSION) {
+        // As `store::load` does: one harmless CLI command migrates the copy.
+        assert!(util::hidden_command(&crate::paths::filee_cli()).arg("presets").output().unwrap().status.success());
+    }
     store::reload_if_changed();
     assert!(store::find_preset("to-png").is_some(), "the data copy has no to-png preset");
 }
@@ -133,10 +139,49 @@ fn cli_failures_skips_and_missing_files() {
     });
     assert_eq!(o.status.state, JobState::Failed);
     assert!(o.status.errors.iter().any(|e| e.contains("not found")), "{:?}", o.status.errors);
+    // The same through JSON mode (a merge), where the message comes as a document on stdout.
+    let o = jobs::run_blocking(&JobSpec {
+        preset_id: "merge-pdf".into(),
+        files: vec![out.join("nonexistent.png"), good.clone()],
+        ..Default::default()
+    });
+    assert_eq!(o.status.state, JobState::Failed);
+    println!("json-mode errors: {:?}", o.status.errors);
+    assert!(o.status.errors.iter().any(|e| e.contains("not found")), "{:?}", o.status.errors);
+    assert!(o.status.errors.iter().all(|e| !e.contains("\"event\"")), "{:?}", o.status.errors);
     // A group is not a conversion.
     let o = jobs::run_blocking(&JobSpec { preset_id: "rotate".into(), files: vec![good], ..Default::default() });
     assert_eq!(o.status.state, JobState::Failed);
     assert!(o.status.errors.iter().any(|e| e.contains("group")), "{:?}", o.status.errors);
+    job_events();
+}
+
+/// Upstream's wording for "give me the password" is what hands an archive over to the hosted Filee; an upstream that
+/// rewords it fails here.
+#[test]
+#[ignore]
+fn an_encrypted_archive_is_recognised_as_needing_a_password() {
+    let _lock = integration_lock();
+    load_store();
+    let out = out_dir("locked");
+    std::fs::copy(test_file("hosted-test.png"), out.join("inside.png")).unwrap();
+    let seven_zip = crate::paths::app_dir().join("engines").join("7zip").join("7z.exe");
+    let made = util::hidden_command(&seven_zip)
+        .args(["a", "-psecret", "secret.7z", "inside.png"])
+        .current_dir(&out)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "7z: {}", String::from_utf8_lossy(&made.stdout));
+    let spec = JobSpec {
+        preset_id: "extract".into(),
+        files: vec![out.join("secret.7z")],
+        output_folder: Some(out.join("extracted")),
+        ..Default::default()
+    };
+    let o = jobs::run_blocking(&spec);
+    println!("locked archive: {:?} {:?}", o.status.state, o.status.errors);
+    assert_eq!(o.status.state, JobState::Failed);
+    assert_eq!(jobs::locked_archives(&spec, &o.results), [out.join("secret.7z")]);
     job_events();
 }
 
@@ -208,6 +253,12 @@ fn history_entry_is_written_in_front_and_read_back() {
     let _lock = integration_lock();
     load_store();
     let _restore = Restore::of(DataFile::History);
+    // The copied settings may have the history off.
+    let _settings = Restore::of(DataFile::Settings);
+    store::mutate(DataFile::Settings, "test", Arc::new(|v: &mut Value| {
+        v["keepHistory"] = json!(true);
+        true
+    }));
     let before: Value = util::read_json_file(&DataFile::History.path()).unwrap_or(json!([]));
     let before_len = before.as_array().unwrap().len();
     let out = out_dir("flow5");
@@ -287,28 +338,35 @@ fn real_formats_output_matches_the_parsers() {
     let live = formats::FormatTable::parse(&list);
     let embedded = formats::FormatTable::embedded();
     assert_eq!(live.formats.len(), embedded.formats.len(), "the embedded list is out of date for this upstream");
+    let targets = |id: &str| formats::parse_targets_json(&run(&["formats", id, "--json"])).expect("a targets document");
     let started = Instant::now();
-    let png = formats::parse_targets(&run(&["formats", "png"]));
+    let png = targets("png");
     println!("formats png: {} now, {} later ({:?})", png.now.len(), png.later.len(), started.elapsed());
     assert!(png.now.contains("jpg") && png.now.contains("pdf"));
-    let dcm = formats::parse_targets(&run(&["formats", "dcm"]));
+    let dcm = targets("dcm");
     println!("formats dcm: {} now, {} later", dcm.now.len(), dcm.later.len());
-    // A read-only source and an extension spelled as the CLI accepts it.
-    let raw = formats::parse_targets(&run(&["formats", "raw"]));
-    assert!(!raw.now.is_empty());
+    // E-book formats Calibre writes: not installed beside the test's copy of Filee unless this computer has it.
+    let xlsx = targets("xlsx");
+    println!("formats xlsx: {} now, later {:?}", xlsx.now.len(), xlsx.later);
+    assert!(xlsx.now.contains("mobi") || xlsx.later.contains("mobi"), "optional engines are not listed");
+    // A read-only source.
+    assert!(!targets("raw").now.is_empty());
 }
 
 #[test]
 #[ignore]
 fn background_build_fills_the_table_and_writes_the_cache() {
     let _lock = integration_lock();
-    let cache = crate::paths::lite_dir().join("formats-2.2.0.json");
+    let version = util::hidden_command(&crate::paths::filee_cli()).arg("version").output().unwrap().stdout;
+    let version = String::from_utf8_lossy(&version).trim().trim_start_matches("filee").trim().to_string();
+    let cache = crate::paths::lite_dir().join(format!("formats-{version}.json"));
     let _ = std::fs::remove_file(&cache);
     let started = Instant::now();
     formats::start_background();
     // A drag of a PNG asks for its source format first.
     formats::request("png");
-    let deadline = Instant::now() + Duration::from_secs(400);
+    // One CLI run per source format (347 in 2.8.0), below normal priority.
+    let deadline = Instant::now() + Duration::from_secs(900);
     loop {
         let (n, done) = formats::progress();
         if done {
@@ -322,7 +380,7 @@ fn background_build_fills_the_table_and_writes_the_cache() {
     assert_eq!(table_png, formats::Route::Now);
     let cached: Value = util::read_json_file(&cache).expect("cache file");
     assert_eq!(cached["complete"], true);
-    assert_eq!(cached["version"], "2.2.0");
+    assert_eq!(cached["version"], version.as_str());
     let n = cached["targets"].as_object().unwrap().len();
     assert!(n > 250, "{n}");
     println!("cache: {} bytes", std::fs::metadata(&cache).unwrap().len());
@@ -413,7 +471,7 @@ fn watch_folder_with_name_rules_uses_a_temporary_preset() {
 #[ignore]
 fn first_run_without_library_files_still_fills_the_donut() {
     let _lock = integration_lock();
-    isolated_data_dir();
+    load_store(); // migrated before its bytes are kept
     let (_p, _q) = (Restore::of(DataFile::Presets), Restore::of(DataFile::Profiles));
     let _ = std::fs::remove_file(isolated_data_dir().join(DataFile::Presets.file_name()));
     let _ = std::fs::remove_file(isolated_data_dir().join(DataFile::Profiles.file_name()));
@@ -422,7 +480,7 @@ fn first_run_without_library_files_still_fills_the_donut() {
     assert!(!faces.front.is_empty(), "the donut is empty when the library files are missing");
     assert!(store::find_preset("to-png").is_some());
     assert!(isolated_data_dir().join(DataFile::Profiles.file_name()).exists(), "upstream's defaults were not written");
-    // integration::PDF_FRONT_DEFAULTS / PDF_BACK_DEFAULT are this upstream's PDF donut (update them when upstream
+    // integration::PDF_DONUT_DEFAULTS has this upstream's PDF donut (update them when upstream
     // changes it, or the PDF groups would never go onto a new computer's donut).
     let pdf = store::profiles().as_array().unwrap().iter().find(|p| p["id"] == "pdf").cloned().unwrap();
     println!("upstream's PDF donut: {} / {}", pdf["presetIds"], pdf["backPresetIds"]);
@@ -434,6 +492,7 @@ fn first_run_without_library_files_still_fills_the_donut() {
 #[ignore]
 fn a_users_own_pdf_donut_gets_no_new_groups() {
     let _lock = integration_lock();
+    load_store(); // migrated before its bytes are kept
     let (_p, _q) = (Restore::of(DataFile::Presets), Restore::of(DataFile::Profiles));
     let marker = isolated_data_dir().join("filee-rust-policy.json");
     let kept_marker = std::fs::read(&marker).ok();
@@ -469,10 +528,10 @@ fn a_users_own_pdf_donut_gets_no_new_groups() {
 #[ignore]
 fn pdf_donut_has_the_office_group_and_it_converts() {
     let _lock = integration_lock();
+    load_store(); // migrated before its bytes are kept
     let (_p, _q) = (Restore::of(DataFile::Presets), Restore::of(DataFile::Profiles));
     let marker = isolated_data_dir().join("filee-rust-policy.json");
     let _ = std::fs::remove_file(&marker);
-    load_store();
     integration::apply_pdf_groups_once();
     store::reload_if_changed();
     assert!(marker.exists());

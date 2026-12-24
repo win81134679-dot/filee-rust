@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 
 use crate::model::Palette;
-use super::theme::{shade, with_alpha};
+use super::theme::with_alpha;
 
 /// Card width in DIPs (the window is 360 wide with a 12 DIP transparent edge for the shadow).
 pub const CARD_W: f32 = 336.0;
@@ -25,18 +25,26 @@ const PAD_Y: f32 = 12.0;
 const ROW_GAP: f32 = 8.0;
 const BUTTON_H: f32 = 30.0;
 const CLOSE: f32 = 20.0;
-const MAX_ERROR_LINES: usize = 4;
+const COPY_GAP: f32 = 4.0;
+/// Upstream scrolls the details in a 96 DIP box (six lines); here the seventh line on is cut.
+const MAX_ERROR_LINES: usize = 6;
+/// The "n more" line under the stack: its card, and the space above it.
+pub const FOOTER_CARD_H: f32 = 28.0;
+pub const FOOTER_GAP: f32 = 12.0;
+pub const FOOTER_H: f32 = FOOTER_GAP + FOOTER_CARD_H;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Close,
     Folder,
     Refresh,
+    Copy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BtnKind {
     Close,
+    Copy,
     Cancel,
     Retry,
     Open,
@@ -68,8 +76,10 @@ pub struct CardModel {
     pub status: String,
     pub progress: Progress,
     pub buttons: Vec<BtnSpec>,
-    /// One failure per line; shown in the danger colour, at most four lines.
+    /// One failure per line; shown in the danger colour, at most six lines.
     pub errors: String,
+    /// "Copied", just after the copy button was used: it shows instead of the icon.
+    pub copied: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -97,7 +107,8 @@ impl Rect {
 pub struct CardLayout {
     pub height: f32,
     title: Rect,
-    close: Rect,
+    pub(super) close: Rect,
+    pub(super) copy: Rect,
     bar: Option<Rect>,
     status: Rect,
     /// (button, its rectangle, width of its label, index in the model's buttons)
@@ -110,6 +121,9 @@ impl CardLayout {
     pub fn hit(&self, x: f32, y: f32) -> Option<BtnKind> {
         if self.close.contains(x, y) {
             return Some(BtnKind::Close);
+        }
+        if self.copy.contains(x, y) {
+            return Some(BtnKind::Copy);
         }
         self.buttons.iter().find(|(_, r, _, _)| r.contains(x, y)).map(|(k, _, _, _)| *k)
     }
@@ -149,7 +163,7 @@ impl Gfx {
                 paths: HashMap::new(),
             };
             gfx.set_fonts(fonts, language);
-            for icon in [Icon::Close, Icon::Folder, Icon::Refresh] {
+            for icon in [Icon::Close, Icon::Folder, Icon::Refresh, Icon::Copy] {
                 if let Some(geometry) = gfx.build_path(icon_data(icon)) {
                     gfx.paths.insert(icon, geometry);
                 }
@@ -326,11 +340,16 @@ impl Gfx {
         let mut layout = CardLayout::default();
         let mut y = PAD_Y;
 
-        let title_w = content_w - CLOSE - ROW_GAP;
+        let copy_w = match &card.copied {
+            Some(label) => (self.text_width(label, 12.0, false) + 8.0).ceil().max(CLOSE),
+            None => CLOSE,
+        };
+        let title_w = content_w - CLOSE - COPY_GAP - copy_w - ROW_GAP;
         let title_h = self.layout(&card.title, 14.0, true, title_w, true).map(|l| Self::metrics(&l).height).unwrap_or(19.0);
         let row_h = title_h.max(CLOSE);
         layout.title = Rect::new(PAD_X, y + (row_h - title_h) / 2.0, title_w, title_h);
         layout.close = Rect::new(PAD_X + content_w - CLOSE, y, CLOSE, CLOSE);
+        layout.copy = Rect::new(layout.close.x - COPY_GAP - copy_w, y, copy_w, CLOSE);
         y += row_h + ROW_GAP;
 
         if !matches!(card.progress, Progress::None) {
@@ -462,6 +481,31 @@ impl Canvas {
         }
     }
 
+    /// A card's shadow and face. Shadow: two soft layers (spec §4.3 CardShadow), approximated by stacked translucent
+    /// rounded rects.
+    fn panel(&self, pal: &Palette, mul: f32, rect: D2D_RECT_F, radius: f32) {
+        let layers: [(f32, f32, u8); 2] = if pal.dark { [(1.0, 3.0, 0x40), (8.0, 24.0, 0x33)] } else { [(1.0, 3.0, 0x12), (6.0, 18.0, 0x0D)] };
+        for (dy, blur, a) in layers {
+            let steps = blur.ceil().max(2.0) as i32;
+            for k in 0..steps {
+                let grow = -blur / 2.0 + (k as f32 + 0.5) * blur / steps as f32;
+                let r = D2D_RECT_F { left: rect.left - grow, top: rect.top + dy - grow, right: rect.right + grow, bottom: rect.bottom + dy + grow };
+                self.fill(with_alpha(0, 0xFF), mul * f32::from(a) / 255.0 / steps as f32, r, (radius + grow).max(0.0));
+            }
+        }
+        self.fill(pal.surface, mul, rect, radius);
+    }
+
+    /// The line under the stack that says how many cards wait, with its top-left at (ox, oy) DIPs.
+    pub fn footer(&self, gfx: &mut Gfx, pal: &Palette, line: &str, (ox, oy): (f32, f32)) {
+        let rect = D2D_RECT_F { left: ox, top: oy, right: ox + CARD_W, bottom: oy + FOOTER_CARD_H };
+        self.panel(pal, 1.0, rect, pal.corner_radius.min(FOOTER_CARD_H / 2.0));
+        if let Some(l) = gfx.layout(line, 12.0, false, CARD_W - 20.0, true) {
+            let h = Gfx::metrics(&l).height;
+            self.text(&l, ox + 10.0, oy + (FOOTER_CARD_H - h) / 2.0, pal.text_muted, 1.0);
+        }
+    }
+
     /// Draws one card with its top-left at (ox, oy) DIPs. `mul` fades the whole card.
     #[allow(clippy::too_many_arguments)]
     pub fn card(
@@ -479,17 +523,7 @@ impl Canvas {
         let small = (radius * 0.55).round();
         let rect = D2D_RECT_F { left: ox, top: oy, right: ox + CARD_W, bottom: oy + layout.height };
 
-        // Shadow: two soft layers (spec §4.3 CardShadow), approximated by stacked translucent rounded rects.
-        let layers: [(f32, f32, u8); 2] = if pal.dark { [(1.0, 3.0, 0x40), (8.0, 24.0, 0x33)] } else { [(1.0, 3.0, 0x12), (6.0, 18.0, 0x0D)] };
-        for (dy, blur, a) in layers {
-            let steps = blur.ceil().max(2.0) as i32;
-            for k in 0..steps {
-                let grow = -blur / 2.0 + (k as f32 + 0.5) * blur / steps as f32;
-                let r = D2D_RECT_F { left: rect.left - grow, top: rect.top + dy - grow, right: rect.right + grow, bottom: rect.bottom + dy + grow };
-                self.fill(with_alpha(0, 0xFF), mul * f32::from(a) / 255.0 / steps as f32, r, (radius + grow).max(0.0));
-            }
-        }
-        self.fill(pal.surface, mul, rect, radius);
+        self.panel(pal, mul, rect, radius);
         self.stroke(pal.border, mul, rect, radius);
 
         // Title.
@@ -503,6 +537,22 @@ impl Canvas {
             self.fill(pal.surface_alt, mul, close.d2d(ox, oy), small.max(4.0));
         }
         self.icon(gfx, Icon::Close, ox + close.x + 4.0, oy + close.y + 4.0, 12.0, scale, pal.text, mul);
+
+        // Copy button.
+        let copy = layout.copy;
+        if ui.hover == Some(BtnKind::Copy) || ui.pressed == Some(BtnKind::Copy) {
+            self.fill(pal.surface_alt, mul, copy.d2d(ox, oy), small.max(4.0));
+        }
+        match &model.copied {
+            Some(label) => {
+                if let Some(l) = gfx.layout(label, 12.0, false, copy.w, true) {
+                    let m = Gfx::metrics(&l);
+                    let x = ox + copy.x + (copy.w - m.width) / 2.0;
+                    self.text(&l, x, oy + copy.y + (copy.h - m.height) / 2.0, pal.text, mul);
+                }
+            }
+            None => self.icon(gfx, Icon::Copy, ox + copy.x + 4.0, oy + copy.y + 4.0, 12.0, scale, pal.text, mul),
+        }
 
         // Progress bar.
         if let Some(bar) = layout.bar {
@@ -542,11 +592,10 @@ impl Canvas {
             let area = r.d2d(ox, oy);
             let text_color;
             if spec.accent {
-                let step = if pal.dark { 1.0 } else { -1.0 };
                 let fill = if pressed {
-                    shade(pal.accent, 0.30 * step)
+                    pal.accent_pressed
                 } else if hovered {
-                    shade(pal.accent, 0.15 * step)
+                    pal.accent_hover
                 } else {
                     pal.accent
                 };
@@ -677,6 +726,7 @@ fn icon_data(icon: Icon) -> &'static str {
     match icon {
         Icon::Close => "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z",
         Icon::Folder => "M10,4H4C2.89,4 2,4.89 2,6V18A2,2 0 0,0 4,20H20A2,2 0 0,0 22,18V8C22,6.89 21.1,6 20,6H12L10,4Z",
+        Icon::Copy => "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z",
         Icon::Refresh => "M17.65,6.35C16.2,4.9 14.21,4 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20C15.73,20 18.84,17.45 19.73,14H17.65C16.83,16.33 14.61,18 12,18A6,6 0 0,1 6,12A6,6 0 0,1 12,6C13.66,6 15.14,6.69 16.22,7.78L13,11H20V4L17.65,6.35Z",
     }
 }
@@ -782,7 +832,7 @@ mod tests {
 
     #[test]
     fn icon_paths_parse() {
-        for icon in [Icon::Close, Icon::Folder, Icon::Refresh] {
+        for icon in [Icon::Close, Icon::Folder, Icon::Refresh, Icon::Copy] {
             let segs = parse_path(icon_data(icon)).unwrap_or_else(|| panic!("{icon:?}"));
             assert!(matches!(segs.first(), Some(Seg::M(..))));
             assert_eq!(segs.last(), Some(&Seg::Z));
